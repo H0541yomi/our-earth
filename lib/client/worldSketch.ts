@@ -1,0 +1,401 @@
+/**
+ * The p5 WEBGL sketch for the first-person world: sky dome, fogged ground with a one-cube grid, every cube
+ * batched into one geometry, and the ghost cube. It reads and moves a shared mutable `World` every
+ * frame, so the React component only mutates data and never touches p5 drawing.
+ */
+import type P5 from "p5";
+import { CUBE_SIDE_METERS, ERASER_INDEX, MAX_BUILD_HEIGHT_CUBES, PALETTE } from "../constants";
+import { cellCenter, cellFor, cellKey, toLocalMeters, type LatLng } from "../grid";
+import type { Cube } from "../types";
+import {
+  aimAt,
+  boxForCube,
+  EYE_HEIGHT_METERS,
+  rayFromCamera,
+  slotCenter,
+  stepPosition,
+  toRenderSpace,
+  type Box,
+  type Slot,
+  type Vector,
+  SPRINT_MULTIPLIER,
+} from "./placement";
+
+export type Target = { slot: Slot; cube: Cube | null; valid: boolean };
+
+/** Mutable state shared between the React component and the sketch. Position is the eye, in local meters from `origin`. */
+export type World = {
+  origin: LatLng;
+  position: Vector;
+  /** Radians clockwise from north. */
+  yaw: number;
+  /** Radians, up positive. */
+  pitch: number;
+  cubes: Map<number, Cube>;
+  /** Set to true whenever cubes or origin change; the sketch then rebuilds its derived data. */
+  dirty: boolean;
+  /** True while the pointer is locked: only then does the sketch move the player. */
+  locked: boolean;
+  /** KeyboardEvent.code values currently held down. */
+  keys: Set<string>;
+  colorIndex: number;
+  /** False when the turn bank is known to be empty: the placement preview turns gray. */
+  hasTurns: boolean;
+  /** G toggles it: left click then places free, client-only ghost blocks instead of real cubes. */
+  ghostMode: boolean;
+  /** Client-only scaffolding (never sent to the server), keyed by cellKey. They are Cubes with id 0. */
+  ghosts: Map<string, Cube>;
+  /** Set to true when ghosts are added or removed; the sketch then rebuilds the ghost boxes and geometry. */
+  ghostsDirty: boolean;
+  /** What the crosshair is aiming at, refreshed every frame. */
+  target: Target | null;
+  hoverCubeId: number | null;
+  onHover: (cube: Cube | null) => void;
+  /** Derived from cubes + origin when dirty. */
+  boxes: Box[];
+  /** Real boxes plus ghost boxes: what the crosshair ray tests against. */
+  aimBoxes: Box[];
+  occupied: Set<string>;
+  geometry: P5.Geometry | null;
+  ghostGeometry: P5.Geometry | null;
+  /** Local-meter position of one grid line crossing, so the drawn grid lines sit on cell edges. */
+  gridAnchor: { east: number; north: number };
+};
+
+/** Creates an empty World that starts at the entry coordinates, eye at standing height, looking along `headingDegrees`. */
+export function createWorld(origin: LatLng, headingDegrees: number): World {
+  return {
+    origin,
+    position: { east: 0, north: 0, up: EYE_HEIGHT_METERS },
+    yaw: (headingDegrees * Math.PI) / 180,
+    pitch: 0,
+    cubes: new Map(),
+    dirty: true,
+    locked: false,
+    keys: new Set(),
+    colorIndex: 5,
+    hasTurns: true,
+    ghostMode: false,
+    ghosts: new Map(),
+    ghostsDirty: false,
+    target: null,
+    hoverCubeId: null,
+    onHover: () => {},
+    boxes: [],
+    aimBoxes: [],
+    occupied: new Set(),
+    geometry: null,
+    ghostGeometry: null,
+    gridAnchor: { east: 0, north: 0 },
+  };
+}
+
+const VERTICAL_FOV_RADIANS = (75 * Math.PI) / 180;
+const NEAR_METERS = 0.2;
+const FAR_METERS = 1200;
+const SKY_RADIUS_METERS = 900;
+const GROUND_SIZE_METERS = 520;
+/** Grid lines are drawn this far (each way) around the player; fog hides the cut-off. */
+const GRID_HALF_EXTENT_METERS = 96;
+const GRID_LINE_WIDTH_METERS = 0.02 * CUBE_SIDE_METERS;
+/** Distance at which fog covers about 63% (exponential squared falloff). */
+const FOG_DISTANCE_METERS = 100;
+
+// Colors as 0-255 triples. The fog color equals the sky at the horizon so the ground melts into it.
+const HORIZON_COLOR = [232, 238, 245] as const;
+const ZENITH_COLOR = [150, 190, 238] as const;
+const GROUND_COLOR = [228, 232, 236] as const;
+const GRID_COLOR = [150, 160, 172] as const;
+const EDGE_COLOR = [20, 20, 24] as const;
+const GHOST_EDGE_COLOR = [170, 235, 255] as const;
+
+/** Returns the fog hooks for p5's built-in shaders: a camera-space distance varying and a mix toward the horizon color. */
+function fogHooks(vertexType: "Vertex" | "StrokeVertex") {
+  const [red, green, blue] = HORIZON_COLOR.map((channel) => (channel / 255).toFixed(4));
+  return {
+    vertexDeclarations: "out float vFogDistance;",
+    fragmentDeclarations: "in float vFogDistance;",
+    [`${vertexType} getCameraInputs`]: `(${vertexType} inputs) { vFogDistance = length(inputs.position); return inputs; }`,
+    "vec4 getFinalColor": `(vec4 color, vec2 texCoord) {
+      float fog = 1.0 - exp(-pow(vFogDistance / ${FOG_DISTANCE_METERS.toFixed(1)}, 2.0));
+      color.rgb = mix(color.rgb, vec3(${red}, ${green}, ${blue}), fog);
+      return color;
+    }`,
+  };
+}
+
+/** Rebuilds the per-cube boxes, occupied-slot set and grid anchor from the current cubes and origin; drops ghosts a real cube now occupies. */
+function rebuildDerived(world: World) {
+  world.boxes = [];
+  world.occupied = new Set();
+  for (const cube of world.cubes.values()) {
+    world.occupied.add(cellKey(cube.row, cube.column, cube.level));
+    world.boxes.push(boxForCube(world.origin, cube));
+  }
+  for (const key of world.ghosts.keys()) {
+    if (world.occupied.has(key)) {
+      world.ghosts.delete(key);
+      world.ghostsDirty = true;
+    }
+  }
+  const entryCell = cellFor(world.origin.latitude, world.origin.longitude);
+  const { east, north } = toLocalMeters(world.origin, cellCenter(entryCell.row, entryCell.column));
+  world.gridAnchor = { east: east + CUBE_SIDE_METERS / 2, north: north + CUBE_SIDE_METERS / 2 };
+}
+
+/** Returns true if a slot may be filled: inside the build height and free of real cubes (cubes may float; ghosts do not block). */
+function isSlotValid(world: World, slot: Slot): boolean {
+  if (slot.level < 0 || slot.level >= MAX_BUILD_HEIGHT_CUBES) return false;
+  return !world.occupied.has(cellKey(slot.row, slot.column, slot.level));
+}
+
+/** Returns the p5 sketch function for a World. Pass to `new p5(sketch, container)`. */
+export function createWorldSketch(world: World, container: HTMLElement) {
+  return (p: P5) => {
+    let skyGeometry: P5.Geometry;
+    let gridGeometry: P5.Geometry;
+    let fillShader: P5.Shader;
+    let strokeShader: P5.Shader;
+
+    /** Builds the sky dome once: horizon color at and below the horizon, fading to the zenith color overhead. */
+    function buildSky() {
+      const elevationsDegrees = [-30, 0, 6, 15, 30, 50, 70, 90];
+      const segments = 32;
+      skyGeometry = p.buildGeometry(() => {
+        p.noStroke();
+        for (let ring = 0; ring < elevationsDegrees.length - 1; ring++) {
+          p.beginShape(p.TRIANGLE_STRIP);
+          for (let segment = 0; segment <= segments; segment++) {
+            const azimuth = (segment / segments) * 2 * Math.PI;
+            for (const elevationDegrees of [elevationsDegrees[ring], elevationsDegrees[ring + 1]]) {
+              const elevation = (elevationDegrees * Math.PI) / 180;
+              const blend = Math.pow(Math.max(0, elevationDegrees) / 90, 0.7);
+              p.fill(
+                HORIZON_COLOR[0] + (ZENITH_COLOR[0] - HORIZON_COLOR[0]) * blend,
+                HORIZON_COLOR[1] + (ZENITH_COLOR[1] - HORIZON_COLOR[1]) * blend,
+                HORIZON_COLOR[2] + (ZENITH_COLOR[2] - HORIZON_COLOR[2]) * blend,
+              );
+              p.vertex(
+                SKY_RADIUS_METERS * Math.cos(elevation) * Math.sin(azimuth),
+                -SKY_RADIUS_METERS * Math.sin(elevation),
+                -SKY_RADIUS_METERS * Math.cos(elevation) * Math.cos(azimuth),
+              );
+            }
+          }
+          p.endShape();
+        }
+      });
+    }
+
+    /**
+     * Builds the one-cube grid once, centered on the origin; draw translates it by whole cubes to follow the player.
+     * ponytail: lines are thin flat boxes, not p5 strokes, because stroke segments that cross the camera plane
+     * render as fat bars; the cost is that they thin out with distance instead of staying 1 px wide.
+     */
+    function buildGrid() {
+      gridGeometry = p.buildGeometry(() => {
+        p.noStroke();
+        p.fill(GRID_COLOR[0], GRID_COLOR[1], GRID_COLOR[2]);
+        const length = GRID_HALF_EXTENT_METERS * 2;
+        for (let offset = -GRID_HALF_EXTENT_METERS; offset <= GRID_HALF_EXTENT_METERS; offset += CUBE_SIDE_METERS) {
+          // Render space is y down: the ground sits at y = +0.02 and the ribbons 1 cm above it.
+          p.push();
+          p.translate(offset, -0.01, 0);
+          p.box(GRID_LINE_WIDTH_METERS, 0.001, length);
+          p.pop();
+          p.push();
+          p.translate(0, -0.01, offset);
+          p.box(length, 0.001, GRID_LINE_WIDTH_METERS);
+          p.pop();
+        }
+      });
+    }
+
+    /** Builds the single batched p5.Geometry holding every loaded cube (palette fill + dark edges). */
+    function rebuildCubes() {
+      if (world.geometry) p.freeGeometry(world.geometry);
+      world.geometry = null;
+      if (world.boxes.length === 0) return;
+      world.geometry = p.buildGeometry(() => {
+        p.stroke(EDGE_COLOR[0], EDGE_COLOR[1], EDGE_COLOR[2]);
+        for (const { cube, min, max } of world.boxes) {
+          const [x, y, z] = toRenderSpace({
+            east: (min.east + max.east) / 2,
+            north: (min.north + max.north) / 2,
+            up: (min.up + max.up) / 2,
+          });
+          p.push();
+          p.translate(x, y, z);
+          p.fill(PALETTE[cube.colorIndex] ?? "#888888");
+          p.box(CUBE_SIDE_METERS);
+          p.pop();
+        }
+      });
+    }
+
+    /** Rebuilds the ghost boxes, the combined aim boxes and the ghost geometry (translucent palette fill, light wireframe). */
+    function rebuildGhosts() {
+      if (world.ghostGeometry) p.freeGeometry(world.ghostGeometry);
+      world.ghostGeometry = null;
+      const ghostBoxes = [...world.ghosts.values()].map((ghost) => boxForCube(world.origin, ghost));
+      world.aimBoxes = world.boxes.concat(ghostBoxes);
+      if (ghostBoxes.length === 0) return;
+      world.ghostGeometry = p.buildGeometry(() => {
+        p.stroke(GHOST_EDGE_COLOR[0], GHOST_EDGE_COLOR[1], GHOST_EDGE_COLOR[2]);
+        for (const { cube, min, max } of ghostBoxes) {
+          const [x, y, z] = toRenderSpace({
+            east: (min.east + max.east) / 2,
+            north: (min.north + max.north) / 2,
+            up: (min.up + max.up) / 2,
+          });
+          p.push();
+          p.translate(x, y, z);
+          p.fill(`${PALETTE[cube.colorIndex] ?? "#888888"}55`);
+          p.box(CUBE_SIDE_METERS);
+          p.pop();
+        }
+      });
+    }
+
+    /** Applies held keys to the player for this frame, scaled by frame time. Does nothing unless the pointer is locked. */
+    function movePlayer() {
+      if (!world.locked) return;
+      const held = (code: string) => (world.keys.has(code) ? 1 : 0);
+      const sprinting = world.keys.has("ControlLeft") || world.keys.has("ControlRight");
+      // Cap the frame time so a stalled tab does not teleport the player; Ctrl sprints by scaling time.
+      const dtSeconds = Math.min(p.deltaTime / 1000, 0.1) * (sprinting ? SPRINT_MULTIPLIER : 1);
+      world.position = stepPosition(
+        world.position,
+        world.yaw,
+        {
+          right: held("KeyD") - held("KeyA"),
+          forward: held("KeyW") - held("KeyS"),
+          up: held("Space") - held("ShiftLeft") - held("ShiftRight"),
+        },
+        dtSeconds,
+      );
+    }
+
+    /** Aims the crosshair ray, stores the target on the world and reports hover changes. */
+    function updateTarget() {
+      const aim = aimAt(world.origin, rayFromCamera(world.position, world.yaw, world.pitch), world.aimBoxes);
+      world.target = aim && { slot: aim.slot, cube: aim.cube, valid: isSlotValid(world, aim.slot) };
+      const hovered = aim?.cube && aim.cube.id !== 0 ? aim.cube : null; // ghosts (id 0) have no owner to show
+      if ((hovered?.id ?? null) !== world.hoverCubeId) {
+        world.hoverCubeId = hovered?.id ?? null;
+        world.onHover(hovered);
+      }
+    }
+
+    p.setup = () => {
+      p.pixelDensity(Math.min(window.devicePixelRatio || 1, 2));
+      p.createCanvas(container.clientWidth, container.clientHeight, p.WEBGL);
+      p.linePerspective(false); // line width in screen pixels, not meters
+      fillShader = p.baseMaterialShader().modify(fogHooks("Vertex"));
+      strokeShader = p.baseStrokeShader().modify(fogHooks("StrokeVertex"));
+      buildSky();
+      buildGrid();
+    };
+
+    p.draw = () => {
+      if (p.width === 0 || p.height === 0) return;
+      movePlayer();
+      if (world.dirty) {
+        rebuildDerived(world);
+        rebuildCubes();
+        world.dirty = false;
+        world.ghostsDirty = true; // aimBoxes embed the real boxes
+      }
+      if (world.ghostsDirty) {
+        rebuildGhosts();
+        world.ghostsDirty = false;
+      }
+      updateTarget();
+
+      const eye = toRenderSpace(world.position);
+      const lookAt = toRenderSpace({
+        east: world.position.east + Math.sin(world.yaw) * Math.cos(world.pitch),
+        north: world.position.north + Math.cos(world.yaw) * Math.cos(world.pitch),
+        up: world.position.up + Math.sin(world.pitch),
+      });
+      p.perspective(VERTICAL_FOV_RADIANS, p.width / p.height, NEAR_METERS, FAR_METERS);
+      p.camera(eye[0], eye[1], eye[2], lookAt[0], lookAt[1], lookAt[2], 0, 1, 0);
+      p.background(HORIZON_COLOR[0], HORIZON_COLOR[1], HORIZON_COLOR[2]);
+
+      // Sky: unlit, built-in shaders, centered on the eye so it never gets closer.
+      p.resetShader();
+      p.push();
+      p.translate(eye[0], eye[1], eye[2]);
+      p.model(skyGeometry);
+      p.pop();
+
+      // Everything else: lit, with distance fog from the modified built-in shaders.
+      p.ambientLight(150);
+      p.directionalLight(110, 110, 110, -0.4, 0.8, -0.3);
+      p.shader(fillShader);
+      p.strokeShader(strokeShader);
+
+      p.push();
+      p.translate(eye[0], 0.02, eye[2]);
+      p.rotateX(p.HALF_PI);
+      p.noStroke();
+      p.fill(GROUND_COLOR[0], GROUND_COLOR[1], GROUND_COLOR[2]);
+      p.plane(GROUND_SIZE_METERS, GROUND_SIZE_METERS);
+      p.pop();
+
+      const anchor = world.gridAnchor;
+      const snappedEast = anchor.east + CUBE_SIDE_METERS * Math.round((world.position.east - anchor.east) / CUBE_SIDE_METERS);
+      const snappedNorth = anchor.north + CUBE_SIDE_METERS * Math.round((world.position.north - anchor.north) / CUBE_SIDE_METERS);
+      p.push();
+      p.translate(snappedEast, 0.02, -snappedNorth);
+      p.model(gridGeometry);
+      p.pop();
+
+      if (world.geometry) {
+        p.strokeWeight(1.5);
+        p.model(world.geometry);
+      }
+
+      // Client-only ghost blocks: translucent, light wireframe.
+      if (world.ghostGeometry) {
+        p.strokeWeight(1);
+        p.model(world.ghostGeometry);
+      }
+
+      // Placement preview: translucent fill; white wireframe (cyan in ghost mode); gray when the slot is invalid or out of turns.
+      // A red outline (cyan for a ghost block) marks the cube a right click would delete.
+      const target = world.target;
+      if (target) {
+        const ready = target.valid && (world.ghostMode || world.hasTurns);
+        const [x, y, z] = toRenderSpace(slotCenter(world.origin, target.slot));
+        p.resetShader();
+        p.noLights();
+        if (target.cube) {
+          const [cubeX, cubeY, cubeZ] = toRenderSpace(slotCenter(world.origin, target.cube));
+          p.push();
+          p.translate(cubeX, cubeY, cubeZ);
+          p.noFill();
+          if (target.cube.id === 0) p.stroke(GHOST_EDGE_COLOR[0], GHOST_EDGE_COLOR[1], GHOST_EDGE_COLOR[2]);
+          else p.stroke(255, 40, 40);
+          p.strokeWeight(4);
+          p.box(CUBE_SIDE_METERS * 1.03);
+          p.pop();
+        }
+        if (world.colorIndex === ERASER_INDEX) return; // the eraser only outlines the cube it would delete
+        p.push();
+        p.translate(x, y, z);
+        if (ready) {
+          p.fill(`${PALETTE[world.colorIndex] ?? "#E50000"}70`);
+          if (world.ghostMode) p.stroke(GHOST_EDGE_COLOR[0], GHOST_EDGE_COLOR[1], GHOST_EDGE_COLOR[2]);
+          else p.stroke(255, 255, 255);
+        } else {
+          p.fill(120, 120, 120, 90);
+          p.stroke(150, 150, 150);
+        }
+        p.strokeWeight(2.5);
+        p.box(CUBE_SIDE_METERS);
+        p.pop();
+      }
+    };
+  };
+}
