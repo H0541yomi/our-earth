@@ -6,9 +6,12 @@ import { CUBE_LOAD_RADIUS_METERS, CUBE_POLL_MILLISECONDS, PALETTE, ERASER_INDEX,
 import { cellCenter, cellKey, fromLocalMeters } from "@/lib/grid";
 import { ApiRequestError, creditsAt, getJson, messageForError, postJson, shortOfCreditsMessage, type HeldBank } from "@/lib/client/api";
 import { clampPitch, LOOK_RADIANS_PER_PIXEL } from "@/lib/client/placement";
-import { createWorld, createWorldSketch } from "@/lib/client/worldSketch";
-import type { CostResponse, CreditBank, Cube, CubesResponse, PlaceRequest, PlaceResponse, RemoveRequest, RemoveResponse, ReportRequest } from "@/lib/types";
-import { Modal } from "./Hud";
+import { createWorld, createWorldSketch, mergeForeignGhosts, type GhostBlock, type GhostVisibility } from "@/lib/client/worldSketch";
+import type {
+  CostResponse, CreditBank, Cube, CubesResponse, GhostResponse, PlaceRequest, PlaceResponse, RemoveGhostRequest, RemoveRequest, RemoveResponse,
+  ReportRequest,
+} from "@/lib/types";
+import { GhostVisibilityMenu, Modal } from "./Hud";
 import Minimap from "./Minimap";
 
 export type WorldStart = { latitude: number; longitude: number; heading: number; key: number };
@@ -23,6 +26,14 @@ const COST_REFRESH_DISTANCE_METERS = 30;
 const COST_REFRESH_MILLISECONDS = 20_000;
 /** localStorage key set once the player has closed the controls help, so it only opens by itself on the first visit. */
 const HELP_SEEN_KEY = "our-earth:help-seen";
+/** localStorage key for the player's ghost visibility choice. */
+const GHOST_VISIBILITY_KEY = "our-earth:ghost-visibility";
+
+/** Reads the saved ghost visibility, defaulting to public so players see each other's blueprints. */
+function savedGhostVisibility(): GhostVisibility {
+  const saved = localStorage.getItem(GHOST_VISIBILITY_KEY);
+  return saved === "none" || saved === "private" ? saved : "public";
+}
 /** Wheel events closer together than this count as one notch, so one notch (or a trackpad flick burst) moves one color. */
 const WHEEL_STEP_MILLISECONDS = 90;
 
@@ -48,7 +59,8 @@ function isTyping(): boolean {
 /**
  * Full-screen first-person p5 WEBGL world for placing cubes. Click to lock the mouse, fly with
  * WASD/Space/Shift (Ctrl to sprint), aim with the center crosshair, left click to place, right click to delete, wheel to
- * change color, G for free client-only ghost blocks (click one outside ghost mode to build it for real), R to report. Loads and polls nearby cubes, shows a
+ * change color, G for free ghost blocks (shared, fade after 15 s; click one outside ghost mode to build it for real), R to report.
+ * The top-right ghost menu picks which ghost blocks show (none, private, public). Loads and polls nearby cubes and ghosts, shows a
  * minimap (click it to go back to the globe) and the player's coordinates. Esc frees the mouse so HUD elements can be clicked;
  * the ? button opens the controls help, which also opens by itself on the first visit.
  */
@@ -57,14 +69,23 @@ export default function WorldView(props: Props) {
   const wrapper = useRef<HTMLDivElement>(null);
   const canvasHost = useRef<HTMLDivElement>(null);
   const sketchRef = useRef<P5 | null>(null);
-  const worldRef = useRef(createWorld({ latitude: start.latitude, longitude: start.longitude }, start.heading));
+  const worldRef = useRef(createWorld({ latitude: start.latitude, longitude: start.longitude }, start.heading, savedGhostVisibility()));
   const latest = useRef(props);
   const [locked, setLocked] = useState(false);
   const [ghostMode, setGhostMode] = useState(false);
+  const [ghostVisibility, setGhostVisibility] = useState<GhostVisibility>(savedGhostVisibility);
   const [hover, setHover] = useState<Cube | null>(null);
   const [coordinates, setCoordinates] = useState({ latitude: start.latitude, longitude: start.longitude });
   const [cost, setCost] = useState<number | null>(null);
   const [helpOpen, setHelpOpen] = useState(() => !localStorage.getItem(HELP_SEEN_KEY));
+
+  /** Switches which ghost blocks show, applies it to the sketch right away and remembers it. */
+  const changeGhostVisibility = useCallback((visibility: GhostVisibility) => {
+    localStorage.setItem(GHOST_VISIBILITY_KEY, visibility);
+    worldRef.current.ghostVisibility = visibility;
+    worldRef.current.ghostsDirty = true;
+    setGhostVisibility(visibility);
+  }, []);
 
   /** Closes the controls help and remembers that the player has seen it. */
   const closeHelp = useCallback(() => {
@@ -149,7 +170,7 @@ export default function WorldView(props: Props) {
       if (!world.locked) {
         if (event.button === 0) sketchRef.current?.requestPointerLock();
       } else if (event.button === 2 || latest.current.colorIndex === ERASER_INDEX) void removeAimed();
-      else if (world.ghostMode) placeGhost();
+      else if (world.ghostMode) void placeGhost();
       else void placeCube();
     };
     /** Stops the browser menu so right click can delete. */
@@ -192,7 +213,8 @@ export default function WorldView(props: Props) {
       const eastEdge = fromLocalMeters(origin, east + CUBE_LOAD_RADIUS_METERS, north).longitude;
       try {
         const data = await getJson<CubesResponse>(
-          `/api/cubes?south=${south}&west=${west}&north=${northEdge}&east=${eastEdge}${full ? "" : `&since=${latestId}`}`,
+          `/api/cubes?south=${south}&west=${west}&north=${northEdge}&east=${eastEdge}${full ? "" : `&since=${latestId}`}` +
+            (world.ghostVisibility === "public" ? "&ghosts=1" : ""),
         );
         if (cancelled || world.origin !== origin) return; // origin moved mid-request; next tick refetches
         if (full) {
@@ -205,6 +227,7 @@ export default function WorldView(props: Props) {
         for (const id of data.removedIds) world.cubes.delete(id);
         for (const cube of data.cubes) world.cubes.set(cube.id, cube);
         if (data.cubes.length > 0 || data.removedIds.length > 0) world.dirty = true;
+        if (data.ghosts) mergeForeignGhosts(world, data.ghosts, Date.now());
         latestId = data.latestId;
       } catch {
         // ponytail: polling errors are silent; the next tick retries.
@@ -301,21 +324,43 @@ export default function WorldView(props: Props) {
       }
     }
 
-    /** Puts a free, client-only ghost block in the aimed slot (never sent to the server). */
-    function placeGhost() {
+    /**
+     * Puts a free ghost block in the aimed slot (replacing another player's there), then shares it so public viewers see it.
+     * If sharing fails the ghost stays as a private one; if it was removed before sharing answered, the share is withdrawn.
+     */
+    async function placeGhost() {
+      const { onToast: toast, colorIndex: color } = latest.current;
       const target = world.target;
       if (!target) return;
-      if (target.slot.level >= MAX_BUILD_HEIGHT_CUBES) return latest.current.onToast("Height limit reached!");
-      if (!target.valid) return latest.current.onToast("Can't place a ghost block there");
+      if (world.ghostVisibility === "none") return toast("Ghost blocks are hidden. Pick Private or Public in the ghost menu");
+      if (target.slot.level >= MAX_BUILD_HEIGHT_CUBES) return toast("Height limit reached!");
+      if (!target.valid) return toast("Can't place a ghost block there");
       const { row, column, level } = target.slot;
       const key = cellKey(row, column, level);
-      if (world.ghosts.has(key)) return;
+      if (world.ghosts.get(key)?.mine) return;
       const center = cellCenter(row, column);
-      world.ghosts.set(key, {
-        id: 0, row, column, level, latitude: center.latitude, longitude: center.longitude,
-        colorIndex: latest.current.colorIndex, creatorName: "", placedAt: "",
-      });
+      const ghost: GhostBlock = {
+        cube: { id: 0, row, column, level, latitude: center.latitude, longitude: center.longitude, colorIndex: color, creatorName: "", placedAt: "" },
+        placedAt: Date.now(),
+        mine: true,
+        serverId: null,
+      };
+      world.ghosts.set(key, ghost);
       world.ghostsDirty = true;
+      try {
+        const body: PlaceRequest = { latitude: center.latitude, longitude: center.longitude, level, colorIndex: color };
+        const { id } = await postJson<GhostResponse>("/api/ghosts", body);
+        ghost.serverId = id;
+        if (world.ghosts.get(key) !== ghost) void withdrawGhost(id);
+      } catch (error) {
+        if (error instanceof ApiRequestError && error.code === "rate_limited") toast("Too many ghost blocks at once. Wait for some to fade");
+      }
+    }
+
+    /** Removes one of my shared ghosts from the server early. Fire and forget: it expires on its own anyway. */
+    async function withdrawGhost(ghostId: number) {
+      const body: RemoveGhostRequest = { ghostId };
+      await postJson("/api/ghosts/remove", body).catch(() => {});
     }
 
     /** Right click: removes the aimed ghost block for free, or deletes the aimed real cube for the spot's price (optimistic, rolled back on error). */
@@ -324,8 +369,12 @@ export default function WorldView(props: Props) {
       const cube = world.target?.cube;
       if (!cube) return toast("Aim at a cube to delete it");
       if (cube.id === 0) {
-        world.ghosts.delete(cellKey(cube.row, cube.column, cube.level));
+        const key = cellKey(cube.row, cube.column, cube.level);
+        const ghost = world.ghosts.get(key);
+        if (!ghost?.mine) return toast("That's another player's ghost block. It fades on its own");
+        world.ghosts.delete(key);
         world.ghostsDirty = true;
+        if (ghost.serverId !== null) void withdrawGhost(ghost.serverId);
         return;
       }
       if (cube.id < 0) return toast("Wait for that cube to finish placing");
@@ -409,11 +458,10 @@ export default function WorldView(props: Props) {
         {cost !== null && <div className="world-cost">{cost.toLocaleString()} credits per cube here</div>}
       </div>
       {!locked && !helpOpen && <div className="panel play-hint">Click to play</div>}
-      {!locked && (
-        <button className="panel-button icon-button help-button" onClick={() => setHelpOpen(true)} aria-label="Controls help" title="Controls">
-          ?
-        </button>
-      )}
+      <GhostVisibilityMenu value={ghostVisibility} onChange={changeGhostVisibility} />
+      <button className="panel-button icon-button help-button" data-hud onClick={() => setHelpOpen(true)} aria-label="Controls help" title="Controls">
+        ?
+      </button>
       {helpOpen && (
         <Modal title="How to play" onClose={closeHelp}>
           <dl className="controls">
@@ -425,7 +473,8 @@ export default function WorldView(props: Props) {
             <dt>Right click</dt><dd>delete a cube (same price)</dd>
             <dt>Eraser brush</dt><dd>left click deletes too</dd>
             <dt>Scroll</dt><dd>change color / eraser</dd>
-            <dt>G</dt><dd>ghost mode: free blueprint blocks only you see; click one with G off to build it</dd>
+            <dt>G</dt><dd>ghost mode: free blueprint blocks that fade after 15 s; click one with G off to build it</dd>
+            <dt>Ghost menu</dt><dd>top right: None hides all ghost blocks, Private only shows yours, Public shows everyone&apos;s</dd>
             <dt>R</dt><dd>report the cube you aim at</dd>
             <dt>Esc</dt><dd>free the mouse to use the buttons</dd>
             <dt>Minimap</dt><dd>click it to go back to the globe</dd>

@@ -55,6 +55,20 @@ create table if not exists credit_banks (
 );
 -- every placement (live or removed) by position and time, for the activity part of block pricing.
 create index if not exists cubes_position_placed on cubes (latitude, longitude, placed_at);
+-- shared ghost blocks: free blueprint blocks that expire after GHOST_LIFETIME_SECONDS (old rows are swept on insert).
+create table if not exists ghosts (
+  id bigserial primary key,
+  actor_key text not null,
+  "row" bigint not null,
+  column_index bigint not null,
+  level smallint not null,
+  latitude double precision not null,
+  longitude double precision not null,
+  color_index smallint not null,
+  created_at timestamptz not null default now()
+);
+create index if not exists ghosts_created_at on ghosts (created_at);
+create index if not exists ghosts_actor_created on ghosts (actor_key, created_at);
 create table if not exists chat_messages (
   id bigserial primary key,
   actor_key text not null,

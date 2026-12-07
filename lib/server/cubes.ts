@@ -6,6 +6,7 @@ import type { Actor } from "../session";
 import type { CostResponse, Cube, CubesResponse, PlaceResponse, RemoveResponse, TeleportResponse, TopsResponse } from "../types";
 import { creditsPerSecondFor, readCreditBank, refundCredits, spendCredits } from "./credits";
 import { currentCooldownSeconds } from "./events";
+import { listGhosts } from "./ghosts";
 import { ApiFailure, isRecord, numberParam } from "./http";
 import { ACTIVITY_TILE_DEGREES, DAILY_WINDOW_DAYS, HOURLY_WINDOW_HOURS, placementCost } from "./pricing";
 
@@ -32,8 +33,8 @@ function toCube(row: CubeRow): Cube {
   };
 }
 
-/** Validates a POST /api/cubes body; throws 400 "invalid" (or "too_high") on bad input. */
-function parsePlaceRequest(body: unknown) {
+/** Validates a POST /api/cubes (or /api/ghosts) body; throws 400 "invalid" (or "too_high") on bad input. */
+export function parsePlaceRequest(body: unknown) {
   if (!isRecord(body)) throw new ApiFailure(400, "invalid", "body must be an object");
   const { latitude, longitude, level, colorIndex } = body;
   if (typeof latitude !== "number" || !Number.isFinite(latitude) || Math.abs(latitude) > 90) throw new ApiFailure(400, "invalid", "bad latitude");
@@ -163,8 +164,11 @@ export function parseBox(search: URLSearchParams, maxSpan = Infinity) {
   return { south, west, north, east };
 }
 
-/** Handles GET /api/cubes: live cubes in a small box, only newer than `since` when given, plus recently removed ids. */
-export async function listCubes(search: URLSearchParams): Promise<CubesResponse> {
+/**
+ * Handles GET /api/cubes: live cubes in a small box, only newer than `since` when given, plus recently removed ids, plus
+ * (with ghosts=1) live ghost blocks other than the viewer's own (`viewerKey`, null for a visitor without a cookie).
+ */
+export async function listCubes(search: URLSearchParams, viewerKey: string | null = null): Promise<CubesResponse> {
   const { south, west, north, east } = parseBox(search, MAX_BOX_SPAN_DEGREES);
   const sinceText = search.get("since");
   const since = sinceText === null ? null : Number(sinceText);
@@ -185,7 +189,8 @@ export async function listCubes(search: URLSearchParams): Promise<CubesResponse>
            and latitude between $1 and $3 and longitude between $2 and $4`,
           [south, west, north, east],
         );
-  return { cubes, latestId, removedIds: removed.map((row) => Number(row.id)) };
+  const ghosts = search.get("ghosts") === "1" ? await listGhosts({ south, west, north, east }, viewerKey) : undefined;
+  return { cubes, latestId, removedIds: removed.map((row) => Number(row.id)), ghosts };
 }
 
 /** Handles GET /api/tops: the highest live cube of every grid cell in a small box, for the zoomed-in map view. */

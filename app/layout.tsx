@@ -1,16 +1,20 @@
 import type { Metadata } from "next";
+import { Analytics } from "@vercel/analytics/next";
 import "./globals.css";
 
 export const metadata: Metadata = {
   title: "Our Earth",
-  description: "A 3D r/place on a globe. Place one cube every 30 seconds in a virtual world.",
+  description: "A 3D r/place on a globe. Earn credits and place cubes in a shared virtual world.",
 };
 
-/** Root HTML shell for every page. */
+/** Root HTML shell for every page; also mounts Vercel Web Analytics (page views, a no-op outside Vercel). */
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     <html lang="en">
-      <body>{children}</body>
+      <body>
+        {children}
+        <Analytics />
+      </body>
     </html>
   );
 }

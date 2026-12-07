@@ -145,6 +145,52 @@ async function main() {
   const liveAtRandom = await query("select 1 from cubes where removed_at is null and latitude = $1 and longitude = $2", [random.latitude, random.longitude]);
   assert.ok(liveAtRandom.length > 0, "random lands on a live cube");
   assert.equal(await codeOf(teleportTarget(new URLSearchParams({ kind: "nowhere" }))), "invalid");
+  // ghosts: shared with others (never echoed to the owner), removable only by the owner, gone after their lifetime, capped per player
+  const { placeGhost, removeGhost } = await import("../lib/server/ghosts");
+  const { GHOST_LIFETIME_SECONDS, MAX_LIVE_GHOSTS_PER_PLAYER } = await import("../lib/constants");
+  const ghostBox = { south: "69.99", west: "69.99", north: "70.01", east: "70.01", ghosts: "1" };
+  const ghostsSeenBy = async (viewerKey: string | null) => (await listCubes(new URLSearchParams(ghostBox), viewerKey)).ghosts ?? [];
+  const ghostOwner = await newActor();
+  const ghostViewer = await newActor();
+  const shared = await placeGhost(ghostOwner, { latitude: 70, longitude: 70, level: 3, colorIndex: 4 });
+  assert.deepEqual((await ghostsSeenBy(ghostViewer.key)).map((ghost) => ghost.id), [shared.id]);
+  assert.equal((await ghostsSeenBy(ghostOwner.key)).length, 0, "owner does not get their own ghosts back");
+  assert.equal((await ghostsSeenBy(null)).length, 1, "a visitor without a cookie sees shared ghosts");
+  assert.equal((await listCubes(new URLSearchParams({ ...ghostBox, ghosts: "0" }))).ghosts, undefined);
+  await removeGhost(ghostViewer, { ghostId: shared.id });
+  assert.equal((await ghostsSeenBy(ghostViewer.key)).length, 1, "someone else cannot remove it");
+  await removeGhost(ghostOwner, { ghostId: shared.id });
+  assert.equal((await ghostsSeenBy(ghostViewer.key)).length, 0, "the owner can");
+  const stale = await placeGhost(ghostOwner, { latitude: 70, longitude: 70, level: 4, colorIndex: 4 });
+  await query(`update ghosts set created_at = now() - make_interval(secs => ${GHOST_LIFETIME_SECONDS + 1}) where id = $1`, [stale.id]);
+  assert.equal((await ghostsSeenBy(ghostViewer.key)).length, 0, "expired ghosts are not listed");
+  const spammer = await newActor();
+  for (let ghost = 0; ghost < MAX_LIVE_GHOSTS_PER_PLAYER; ghost += 1) await placeGhost(spammer, { latitude: 71, longitude: 71, level: 0, colorIndex: 1 });
+  assert.equal(await codeOf(placeGhost(spammer, { latitude: 71, longitude: 71, level: 0, colorIndex: 1 })), "rate_limited");
+
+  // client ghost logic: fade, visibility filter, merging other players' ghosts
+  const { createWorld, ghostOpacity, isGhostVisible, mergeForeignGhosts } = await import("../lib/client/worldSketch");
+  const lifetimeMilliseconds = GHOST_LIFETIME_SECONDS * 1000;
+  const fresh = { cube: { id: 0, row: 1, column: 1, level: 0, latitude: 0, longitude: 0, colorIndex: 0, creatorName: "", placedAt: "" }, placedAt: 0, mine: true, serverId: null };
+  assert.equal(ghostOpacity(fresh, 1000), 1);
+  assert.ok(Math.abs(ghostOpacity(fresh, lifetimeMilliseconds - 2500) - 0.5) < 1e-9, "half faded 2.5 s before the end");
+  assert.equal(ghostOpacity(fresh, lifetimeMilliseconds), 0);
+  const theirs = { ...fresh, mine: false };
+  assert.deepEqual(
+    (["none", "private", "public"] as const).map((mode) => [isGhostVisible(mode, fresh), isGhostVisible(mode, theirs)]),
+    [[false, false], [true, false], [true, true]],
+  );
+  const world = createWorld({ latitude: 70, longitude: 70 }, 0);
+  world.ghosts.set(cellKey(1, 1, 0), fresh);
+  const foreign = { id: 9, row: 2, column: 2, level: 0, latitude: 70, longitude: 70, colorIndex: 3, ageMilliseconds: 4000 };
+  mergeForeignGhosts(world, [foreign], 10_000);
+  assert.equal(world.ghosts.get(cellKey(2, 2, 0))?.placedAt, 6000, "age is converted to the local clock");
+  mergeForeignGhosts(world, [], 11_000);
+  assert.ok(!world.ghosts.has(cellKey(2, 2, 0)) && world.ghosts.has(cellKey(1, 1, 0)), "gone from the server = gone; mine untouched");
+  world.occupied.add(cellKey(2, 2, 0));
+  mergeForeignGhosts(world, [foreign], 12_000);
+  assert.ok(!world.ghosts.has(cellKey(2, 2, 0)), "a real cube in the slot wins");
+
   console.log("all checks passed");
 }
 

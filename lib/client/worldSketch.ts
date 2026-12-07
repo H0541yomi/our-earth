@@ -1,12 +1,12 @@
 /**
  * The p5 WEBGL sketch for the first-person world: sky dome, fogged ground with a one-cube grid, every cube
- * batched into one geometry, and the ghost cube. It reads and moves a shared mutable `World` every
- * frame, so the React component only mutates data and never touches p5 drawing.
+ * batched into one geometry, fading ghost blocks, and the placement preview. It reads and moves a shared mutable `World`
+ * every frame, so the React component only mutates data and never touches p5 drawing.
  */
 import type P5 from "p5";
-import { CUBE_SIDE_METERS, ERASER_INDEX, MAX_BUILD_HEIGHT_CUBES, PALETTE } from "../constants";
+import { CUBE_SIDE_METERS, ERASER_INDEX, GHOST_LIFETIME_SECONDS, MAX_BUILD_HEIGHT_CUBES, PALETTE } from "../constants";
 import { cellCenter, cellFor, cellKey, toLocalMeters, type LatLng } from "../grid";
-import type { Cube } from "../types";
+import type { Cube, Ghost } from "../types";
 import {
   aimAt,
   boxForCube,
@@ -22,6 +22,15 @@ import {
 } from "./placement";
 
 export type Target = { slot: Slot; cube: Cube | null; valid: boolean };
+
+/** Which ghost blocks the player sees (and can aim at): none, only their own, or everyone's. */
+export type GhostVisibility = "none" | "private" | "public";
+
+/**
+ * One ghost block. `cube` is a Cube with id 0 (so aiming code can tell ghosts apart); `placedAt` is local Date.now()
+ * milliseconds; `serverId` is the shared row id (null until the share request answers, or if sharing failed).
+ */
+export type GhostBlock = { cube: Cube; placedAt: number; mine: boolean; serverId: number | null };
 
 /** Mutable state shared between the React component and the sketch. Position is the eye, in local meters from `origin`. */
 export type World = {
@@ -46,9 +55,10 @@ export type World = {
    * cubes. With it off, aiming at a ghost targets the ghost's own slot, so a click builds the blueprint for real.
    */
   ghostMode: boolean;
-  /** Client-only scaffolding (never sent to the server), keyed by cellKey. They are Cubes with id 0. */
-  ghosts: Map<string, Cube>;
-  /** Set to true when ghosts are added or removed; the sketch then rebuilds the ghost boxes and geometry. */
+  /** Ghost blocks (mine and, in public mode, other players'), keyed by cellKey. Each expires GHOST_LIFETIME_SECONDS after placedAt. */
+  ghosts: Map<string, GhostBlock>;
+  ghostVisibility: GhostVisibility;
+  /** Set to true when ghosts or the visibility change; the sketch then rebuilds the visible ghost boxes and aim boxes. */
   ghostsDirty: boolean;
   /** What the crosshair is aiming at, refreshed every frame. */
   target: Target | null;
@@ -56,17 +66,18 @@ export type World = {
   onHover: (cube: Cube | null) => void;
   /** Derived from cubes + origin when dirty. */
   boxes: Box[];
-  /** Real boxes plus ghost boxes: what the crosshair ray tests against. */
+  /** Real boxes plus visible ghost boxes: what the crosshair ray tests against. */
   aimBoxes: Box[];
+  /** Visible ghosts with their boxes, drawn one by one each frame so each can fade on its own. */
+  ghostBoxes: { box: Box; ghost: GhostBlock }[];
   occupied: Set<string>;
   geometry: P5.Geometry | null;
-  ghostGeometry: P5.Geometry | null;
   /** Local-meter position of one grid line crossing, so the drawn grid lines sit on cell edges. */
   gridAnchor: { east: number; north: number };
 };
 
 /** Creates an empty World that starts at the entry coordinates, eye at standing height, looking along `headingDegrees`. */
-export function createWorld(origin: LatLng, headingDegrees: number): World {
+export function createWorld(origin: LatLng, headingDegrees: number, ghostVisibility: GhostVisibility = "public"): World {
   return {
     origin,
     position: { east: 0, north: 0, up: EYE_HEIGHT_METERS },
@@ -80,15 +91,16 @@ export function createWorld(origin: LatLng, headingDegrees: number): World {
     canAfford: true,
     ghostMode: false,
     ghosts: new Map(),
+    ghostVisibility,
     ghostsDirty: false,
     target: null,
     hoverCubeId: null,
     onHover: () => {},
     boxes: [],
     aimBoxes: [],
+    ghostBoxes: [],
     occupied: new Set(),
     geometry: null,
-    ghostGeometry: null,
     gridAnchor: { east: 0, north: 0 },
   };
 }
@@ -111,6 +123,65 @@ const GROUND_COLOR = [228, 232, 236] as const;
 const GRID_COLOR = [150, 160, 172] as const;
 const EDGE_COLOR = [20, 20, 24] as const;
 const GHOST_EDGE_COLOR = [170, 235, 255] as const;
+/** Ghost fill opacity (0-255) while fresh; ghosts fade linearly to nothing over their last GHOST_FADE_SECONDS. */
+const GHOST_FILL_ALPHA = 85;
+const GHOST_FADE_SECONDS = 5;
+const GHOST_LIFETIME_MILLISECONDS = GHOST_LIFETIME_SECONDS * 1000;
+
+/** Returns a palette color's red, green and blue channels (0-255). */
+function paletteRgb(colorIndex: number): [number, number, number] {
+  const hex = PALETTE[colorIndex] ?? "#888888";
+  return [1, 3, 5].map((start) => parseInt(hex.slice(start, start + 2), 16)) as [number, number, number];
+}
+
+/** Returns true if the player's ghost visibility setting shows this ghost. */
+export function isGhostVisible(visibility: GhostVisibility, ghost: GhostBlock): boolean {
+  return visibility === "public" || (visibility === "private" && ghost.mine);
+}
+
+/** Returns how opaque a ghost is at time `now` (1 when fresh, falling to 0 at the end of its life). */
+export function ghostOpacity(ghost: GhostBlock, now: number): number {
+  const remainingSeconds = (GHOST_LIFETIME_MILLISECONDS - (now - ghost.placedAt)) / 1000;
+  return Math.min(1, Math.max(0, remainingSeconds / GHOST_FADE_SECONDS));
+}
+
+/**
+ * Brings other players' ghosts in line with the server's list for the loaded box (which never includes the player's
+ * own): adds new ones, drops ones that are gone (expired or removed by their owner), and skips slots a real cube fills.
+ */
+export function mergeForeignGhosts(world: World, ghosts: Ghost[], now: number) {
+  const listed = new Set(ghosts.map((ghost) => ghost.id));
+  for (const [key, entry] of world.ghosts) {
+    if (!entry.mine && (entry.serverId === null || !listed.has(entry.serverId))) {
+      world.ghosts.delete(key);
+      world.ghostsDirty = true;
+    }
+  }
+  for (const ghost of ghosts) {
+    const key = cellKey(ghost.row, ghost.column, ghost.level);
+    if (world.ghosts.has(key) || world.occupied.has(key)) continue;
+    world.ghosts.set(key, {
+      cube: {
+        id: 0, row: ghost.row, column: ghost.column, level: ghost.level, latitude: ghost.latitude, longitude: ghost.longitude,
+        colorIndex: ghost.colorIndex, creatorName: "", placedAt: "",
+      },
+      placedAt: now - ghost.ageMilliseconds,
+      mine: false,
+      serverId: ghost.id,
+    });
+    world.ghostsDirty = true;
+  }
+}
+
+/** Deletes ghosts whose lifetime is over; marks the ghost boxes for a rebuild when any went. */
+function expireGhosts(world: World, now: number) {
+  for (const [key, ghost] of world.ghosts) {
+    if (now - ghost.placedAt >= GHOST_LIFETIME_MILLISECONDS) {
+      world.ghosts.delete(key);
+      world.ghostsDirty = true;
+    }
+  }
+}
 
 /** Returns the fog hooks for p5's built-in shaders: a camera-space distance varying and a mix toward the horizon color. */
 function fogHooks(vertexType: "Vertex" | "StrokeVertex") {
@@ -236,28 +307,35 @@ export function createWorldSketch(world: World, container: HTMLElement) {
       });
     }
 
-    /** Rebuilds the ghost boxes, the combined aim boxes and the ghost geometry (translucent palette fill, light wireframe). */
+    /** Rebuilds the visible ghost boxes and the combined aim boxes (real cubes plus the ghosts the visibility setting shows). */
     function rebuildGhosts() {
-      if (world.ghostGeometry) p.freeGeometry(world.ghostGeometry);
-      world.ghostGeometry = null;
-      const ghostBoxes = [...world.ghosts.values()].map((ghost) => boxForCube(world.origin, ghost));
-      world.aimBoxes = world.boxes.concat(ghostBoxes);
-      if (ghostBoxes.length === 0) return;
-      world.ghostGeometry = p.buildGeometry(() => {
-        p.stroke(GHOST_EDGE_COLOR[0], GHOST_EDGE_COLOR[1], GHOST_EDGE_COLOR[2]);
-        for (const { cube, min, max } of ghostBoxes) {
-          const [x, y, z] = toRenderSpace({
-            east: (min.east + max.east) / 2,
-            north: (min.north + max.north) / 2,
-            up: (min.up + max.up) / 2,
-          });
-          p.push();
-          p.translate(x, y, z);
-          p.fill(`${PALETTE[cube.colorIndex] ?? "#888888"}55`);
-          p.box(CUBE_SIDE_METERS);
-          p.pop();
-        }
-      });
+      world.ghostBoxes = [...world.ghosts.values()]
+        .filter((ghost) => isGhostVisible(world.ghostVisibility, ghost))
+        .map((ghost) => ({ box: boxForCube(world.origin, ghost.cube), ghost }));
+      world.aimBoxes = world.boxes.concat(world.ghostBoxes.map(({ box }) => box));
+    }
+
+    /**
+     * Draws each visible ghost as a translucent box with a light wireframe, fading over its last seconds.
+     * ponytail: immediate-mode boxes, one draw per ghost per frame; batch them again if hundreds of ghosts show up at once.
+     */
+    function drawGhosts(now: number) {
+      p.strokeWeight(1);
+      for (const { box, ghost } of world.ghostBoxes) {
+        const opacity = ghostOpacity(ghost, now);
+        const [red, green, blue] = paletteRgb(ghost.cube.colorIndex);
+        const [x, y, z] = toRenderSpace({
+          east: (box.min.east + box.max.east) / 2,
+          north: (box.min.north + box.max.north) / 2,
+          up: (box.min.up + box.max.up) / 2,
+        });
+        p.push();
+        p.translate(x, y, z);
+        p.fill(red, green, blue, GHOST_FILL_ALPHA * opacity);
+        p.stroke(GHOST_EDGE_COLOR[0], GHOST_EDGE_COLOR[1], GHOST_EDGE_COLOR[2], 255 * opacity);
+        p.box(CUBE_SIDE_METERS);
+        p.pop();
+      }
     }
 
     /** Applies held keys to the player for this frame, scaled by frame time. Does nothing unless the pointer is locked. */
@@ -312,6 +390,8 @@ export function createWorldSketch(world: World, container: HTMLElement) {
         world.dirty = false;
         world.ghostsDirty = true; // aimBoxes embed the real boxes
       }
+      const now = Date.now();
+      expireGhosts(world, now);
       if (world.ghostsDirty) {
         rebuildGhosts();
         world.ghostsDirty = false;
@@ -362,11 +442,7 @@ export function createWorldSketch(world: World, container: HTMLElement) {
         p.model(world.geometry);
       }
 
-      // Client-only ghost blocks: translucent, light wireframe.
-      if (world.ghostGeometry) {
-        p.strokeWeight(1);
-        p.model(world.ghostGeometry);
-      }
+      drawGhosts(now);
 
       // Placement preview: translucent fill; white wireframe (cyan in ghost mode); gray when the slot is invalid or unaffordable.
       // A red outline (cyan for a ghost block) marks the cube a right click would delete.

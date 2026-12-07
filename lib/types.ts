@@ -39,12 +39,24 @@ export type CostResponse = { cost: number };
  */
 export type TeleportResponse = { latitude: number; longitude: number };
 
+/** Another player's ghost block: a free blueprint block that lives GHOST_LIFETIME_SECONDS. ageMilliseconds avoids clock skew. */
+export type Ghost = { id: number; row: number; column: number; level: number; latitude: number; longitude: number; colorIndex: number; ageMilliseconds: number };
+
 /**
- * GET /api/cubes?south=&west=&north=&east=[&since=<id>]
+ * GET /api/cubes?south=&west=&north=&east=[&since=<id>][&ghosts=1]
  * Without `since`: every live cube in the box (max 5000). With `since`: only cubes with id > since.
  * removedIds: ids removed (by players or moderation) in the last 60 s when `since` is given (empty without `since`).
+ * ghosts: with `ghosts=1`, every live ghost block in the box except the caller's own (absent otherwise).
  */
-export type CubesResponse = { cubes: Cube[]; latestId: number; removedIds: number[] };
+export type CubesResponse = { cubes: Cube[]; latestId: number; removedIds: number[]; ghosts?: Ghost[] };
+
+/**
+ * POST /api/ghosts with a PlaceRequest body: shares a free ghost block for GHOST_LIFETIME_SECONDS. Responds with its id;
+ * 429 "rate_limited" past MAX_LIVE_GHOSTS_PER_PLAYER live ghosts.
+ * POST /api/ghosts/remove { ghostId } removes one of the caller's own ghosts early; responds { ok: true } (also when already gone).
+ */
+export type GhostResponse = { id: number };
+export type RemoveGhostRequest = { ghostId: number };
 
 /**
  * GET /api/tops?south=&west=&north=&east= (box at most 0.05° per side) — for each grid cell, its highest live cube,
@@ -54,7 +66,7 @@ export type CellTop = { row: number; column: number; level: number; latitude: nu
 export type TopsResponse = { tops: CellTop[] };
 
 /**
- * POST /api/cubes body. The server snaps latitude/longitude to the grid cell. Responds with PlaceResponse.
+ * POST /api/cubes (and POST /api/ghosts) body. The server snaps latitude/longitude to the grid cell. Responds with PlaceResponse.
  * Cubes may float: there is no support rule (players build in the air against client-only ghost blocks).
  * "unsupported" is no longer returned.
  */

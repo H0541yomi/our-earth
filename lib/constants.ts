@@ -15,6 +15,11 @@ export const SECONDS_PER_BASE_COST = 30;
 /** Most credits a player can bank: 30 minutes of earning (60 ordinary cubes, about 4 in Midtown Manhattan). New players start full. */
 export const MAX_CREDITS = 6000;
 
+/** Ghost blocks (free, shared blueprint blocks) fade out and disappear this long after they are placed. */
+export const GHOST_LIFETIME_SECONDS = 15;
+/** Most ghost blocks one player can have alive at once, so a spammer cannot flood everyone's public view. */
+export const MAX_LIVE_GHOSTS_PER_PLAYER = 200;
+
 /** Highest stack level allowed; level 0 sits on the ground. */
 export const MAX_BUILD_HEIGHT_CUBES = 100;
 

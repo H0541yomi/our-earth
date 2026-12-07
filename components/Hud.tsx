@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { CHAT_MAX_LENGTH, CHAT_POLL_MILLISECONDS, PALETTE, ERASER_INDEX } from "@/lib/constants";
 import { creditsAt, getJson, messageForError, postJson, type HeldBank } from "@/lib/client/api";
+import type { GhostVisibility } from "@/lib/client/worldSketch";
 import type {
   ChatMessage,
   ChatResponse,
@@ -80,6 +81,60 @@ export function Modal({ title, onClose, children }: { title: string; onClose: ()
           </button>
         </div>
         {children}
+      </div>
+    </div>
+  );
+}
+
+const GHOST_PATH = "M5 20V10a7 7 0 0 1 14 0v10l-2.3-1.6L14.3 20 12 18.4 9.7 20l-2.4-1.6Z";
+
+/** A ghost outline for a visibility mode: crossed out for none, one ghost for private, two for public. */
+function GhostIcon({ visibility }: { visibility: GhostVisibility }) {
+  return (
+    <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round">
+      {visibility === "public" && <path d={GHOST_PATH} transform="translate(4 -2) scale(0.8)" opacity="0.55" />}
+      <path d={GHOST_PATH} transform={visibility === "public" ? "translate(-1 3) scale(0.85)" : undefined} />
+      <circle cx="9.5" cy="10.5" r="1" fill="currentColor" stroke="none" transform={visibility === "public" ? "translate(-1 3) scale(0.85)" : undefined} />
+      <circle cx="14.5" cy="10.5" r="1" fill="currentColor" stroke="none" transform={visibility === "public" ? "translate(-1 3) scale(0.85)" : undefined} />
+      {visibility === "none" && <path d="M3.5 3.5l17 17" strokeLinecap="round" />}
+    </svg>
+  );
+}
+
+const GHOST_VISIBILITY_OPTIONS: { value: GhostVisibility; label: string; description: string }[] = [
+  { value: "none", label: "None", description: "Hide all ghost blocks" },
+  { value: "private", label: "Private", description: "Only show your ghost blocks" },
+  { value: "public", label: "Public", description: "Show all ghost blocks" },
+];
+
+/**
+ * Top-right ghost visibility switch for the world: an icon of the current mode that expands on hover (or keyboard focus)
+ * into the three modes with their descriptions. Marked data-hud so clicking it never grabs the mouse for the world.
+ */
+export function GhostVisibilityMenu({ value, onChange }: { value: GhostVisibility; onChange: (visibility: GhostVisibility) => void }) {
+  const current = GHOST_VISIBILITY_OPTIONS.find((option) => option.value === value)!;
+  return (
+    <div className="ghost-menu" data-hud>
+      <button className="panel-button icon-button" aria-label={`Ghost blocks: ${current.label}`} title={`Ghost blocks: ${current.label}`}>
+        <GhostIcon visibility={value} />
+      </button>
+      <div className="ghost-menu-options">
+        <div className="panel ghost-menu-list" role="group" aria-label="Ghost block visibility">
+          {GHOST_VISIBILITY_OPTIONS.map((option) => (
+            <button
+              key={option.value}
+              className={`ghost-option${option.value === value ? " selected" : ""}`}
+              aria-pressed={option.value === value}
+              onClick={() => onChange(option.value)}
+            >
+              <GhostIcon visibility={option.value} />
+              <span>
+                <strong>{option.label}</strong>
+                <span className="muted">{option.description}</span>
+              </span>
+            </button>
+          ))}
+        </div>
       </div>
     </div>
   );

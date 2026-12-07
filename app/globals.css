@@ -74,6 +74,15 @@ kbd { font: inherit; font-size: 11px; opacity: 0.7; border: 1px solid currentCol
 .modal-header .icon-button { width: 28px; height: 28px; background: none; border: 0; color: var(--muted); cursor: pointer; transition: color 140ms var(--ease-out); }
 .modal-header .icon-button:hover { color: var(--text); }
 .navigation-button, .help-button { position: fixed; top: 12px; right: 12px; z-index: 30; }
+/* ghost visibility menu: icon that expands on hover; the options sit flush under it (padding, not margin) so hover never breaks */
+.ghost-menu { position: fixed; top: 12px; right: 56px; z-index: 30; }
+.ghost-menu-options { position: absolute; top: 100%; right: 0; padding-top: 6px; opacity: 0; transform: translateY(-4px) scale(0.97); transform-origin: top right; pointer-events: none; transition: opacity 150ms var(--ease-out), transform 150ms var(--ease-out); }
+.ghost-menu:hover .ghost-menu-options, .ghost-menu:focus-within .ghost-menu-options { opacity: 1; transform: none; pointer-events: auto; }
+.ghost-menu-list { display: grid; gap: 2px; padding: 6px; min-width: 250px; background: rgba(18, 18, 22, 0.92); }
+.ghost-option { display: flex; gap: 10px; align-items: center; padding: 8px 10px; border: 0; border-radius: 7px; background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; transition: background-color 120ms var(--ease-out); }
+.ghost-option > span { display: grid; }
+.ghost-option:hover { background: rgba(255, 255, 255, 0.07); }
+.ghost-option.selected { background: rgba(170, 235, 255, 0.14); color: #aaebff; }
 .navigation-options { display: grid; gap: 8px; }
 .navigation-options .panel-button { display: grid; gap: 2px; text-align: left; padding: 10px 12px; }
 .navigation-options .panel-button:disabled { opacity: 0.6; cursor: progress; }
@@ -117,7 +126,8 @@ main[data-mode="world"] .banner { top: 56px; }
 .drag-pin { position: fixed; z-index: 40; transform: translate(-50%, -100%); pointer-events: none; }
 
 /* world */
-.world { position: fixed; inset: 0; z-index: 10; background: #e8eef5; }
+/* No z-index: the world paints over the globe by DOM order, and staying out of its own stacking context lets its modal cover the palette. */
+.world { position: absolute; inset: 0; background: #e8eef5; }
 .world[data-locked="true"] { cursor: none; }
 .crosshair { position: absolute; left: 50%; top: 50%; width: 18px; height: 18px; transform: translate(-50%, -50%); pointer-events: none; mix-blend-mode: difference; }
 .crosshair::before, .crosshair::after { content: ""; position: absolute; background: #fff; }
