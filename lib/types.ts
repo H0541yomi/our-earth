@@ -18,13 +18,26 @@ export type Cube = {
 };
 
 /**
- * Turn bank: every placement or deletion spends 1 turn; 1 turn is earned every `cooldownSeconds`, up to `maxTurns`.
- * nextTurnAt is when the next turn arrives (null when the bank is full or the cooldown is 0).
+ * Credit bank: credits accrue continuously at `creditsPerSecond` up to `maxCredits`; placing or deleting a cube spends
+ * that spot's cost. `credits` is the balance at the moment the server answered (fractional; show it floored).
  */
-export type TurnBank = { turns: number; maxTurns: number; nextTurnAt: string | null; cooldownSeconds: number };
+export type CreditBank = { credits: number; maxCredits: number; creditsPerSecond: number };
 
-/** GET /api/me — my anonymous name and how many turns I have. Sets the player cookie if missing. */
-export type Me = TurnBank & { displayName: string };
+/** GET /api/me — my anonymous name and my credit bank. Sets the player cookie if missing. */
+export type Me = CreditBank & { displayName: string };
+
+/**
+ * GET /api/cost?latitude=&longitude= — what one cube costs at a point right now: the location's base cost
+ * (country and city population) times how busy its ~1 km area has been (blocks per day and per hour), capped at maxCredits.
+ */
+export type CostResponse = { cost: number };
+
+/**
+ * GET /api/teleport?kind=random|hotspot — a place worth visiting. random: a random live cube. hotspot: the latest cube
+ * in the ~1 km tile where the most different players built in the last 6 hours (else the last 7 days).
+ * 404 "not_found" when there are no cubes yet.
+ */
+export type TeleportResponse = { latitude: number; longitude: number };
 
 /**
  * GET /api/cubes?south=&west=&north=&east=[&since=<id>]
@@ -46,17 +59,18 @@ export type TopsResponse = { tops: CellTop[] };
  * "unsupported" is no longer returned.
  */
 export type PlaceRequest = { latitude: number; longitude: number; level: number; colorIndex: number };
-export type PlaceResponse = TurnBank & { cube: Cube };
+export type PlaceResponse = CreditBank & { cube: Cube };
 
-/** POST /api/cubes/remove body: delete any live cube (anyone's) for 1 turn. Responds with RemoveResponse; 404 "not_found" if already gone. */
+/** POST /api/cubes/remove body: delete any live cube (anyone's) for the same cost as placing there. Responds with RemoveResponse; 404 "not_found" if already gone. */
 export type RemoveRequest = { cubeId: number };
-export type RemoveResponse = TurnBank & { cubeId: number };
+export type RemoveResponse = CreditBank & { cubeId: number };
 
 /** GET /api/chat[?since=<id>] → last 50 messages, or messages after `since`. POST /api/chat { body } → ChatMessage. */
 export type ChatMessage = { id: number; displayName: string; isGuest: boolean; body: string; createdAt: string };
 export type ChatResponse = { messages: ChatMessage[] };
 
 /** Events. */
+/** cooldownSeconds: seconds to earn one base-cost cube's credits while the Rush Hour runs. */
 export type RushHourRules = { cooldownSeconds: number };
 export type TerritoryWarsRules = { name: string; south: number; west: number; north: number; east: number };
 export type LandmarkRules = { name: string; latitude: number; longitude: number; heading: number };
@@ -79,7 +93,7 @@ export type EventsResponse = {
 export type ReportRequest = { targetType: "cube" | "chat"; targetId: number; reason: string };
 
 export type ApiErrorCode =
-  | "no_turns"
+  | "no_credits"
   | "not_found"
   | "occupied"
   | "unsupported"
@@ -91,5 +105,5 @@ export type ApiErrorCode =
   | "conflict"
   | "internal";
 
-/** nextTurnAt accompanies "no_turns"; nextAllowedAt accompanies chat "rate_limited". */
-export type ApiError = { error: string; code: ApiErrorCode; nextTurnAt?: string; nextAllowedAt?: string };
+/** nextAllowedAt accompanies chat "rate_limited". */
+export type ApiError = { error: string; code: ApiErrorCode; nextAllowedAt?: string };

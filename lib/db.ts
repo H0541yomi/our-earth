@@ -42,17 +42,19 @@ create table if not exists cubes (
 create unique index if not exists cubes_live_cell on cubes (cell_key) where removed_at is null;
 create index if not exists cubes_live_position on cubes (latitude, longitude) where removed_at is null;
 create index if not exists cubes_removed_at on cubes (removed_at) where removed_at is not null;
--- cooldowns is now only the chat rate limit (placement uses turn_banks).
+-- cooldowns is now only the chat rate limit (placement uses credit_banks).
 create table if not exists cooldowns (
   actor_key text primary key,
   next_allowed_at timestamptz not null
 );
 alter table cubes add column if not exists removed_by text;
-create table if not exists turn_banks (
+create table if not exists credit_banks (
   actor_key text primary key,
-  turns int not null,
+  credits double precision not null,
   updated_at timestamptz not null
 );
+-- every placement (live or removed) by position and time, for the activity part of block pricing.
+create index if not exists cubes_position_placed on cubes (latitude, longitude, placed_at);
 create table if not exists chat_messages (
   id bigserial primary key,
   actor_key text not null,

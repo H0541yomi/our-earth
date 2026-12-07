@@ -1,13 +1,14 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type P5 from "p5";
 import { CUBE_LOAD_RADIUS_METERS, CUBE_POLL_MILLISECONDS, PALETTE, ERASER_INDEX, MAX_BUILD_HEIGHT_CUBES, FEATURES } from "@/lib/constants";
 import { cellCenter, cellKey, fromLocalMeters } from "@/lib/grid";
-import { ApiRequestError, getJson, messageForError, postJson } from "@/lib/client/api";
+import { ApiRequestError, creditsAt, getJson, messageForError, postJson, shortOfCreditsMessage, type HeldBank } from "@/lib/client/api";
 import { clampPitch, LOOK_RADIANS_PER_PIXEL } from "@/lib/client/placement";
 import { createWorld, createWorldSketch } from "@/lib/client/worldSketch";
-import type { Cube, CubesResponse, PlaceRequest, PlaceResponse, RemoveRequest, RemoveResponse, ReportRequest, TurnBank } from "@/lib/types";
+import type { CostResponse, CreditBank, Cube, CubesResponse, PlaceRequest, PlaceResponse, RemoveRequest, RemoveResponse, ReportRequest } from "@/lib/types";
+import { Modal } from "./Hud";
 import Minimap from "./Minimap";
 
 export type WorldStart = { latitude: number; longitude: number; heading: number; key: number };
@@ -17,6 +18,11 @@ const FULL_REFRESH_MILLISECONDS = 30_000;
 const FULL_REFRESH_DISTANCE_METERS = 50;
 /** Float precision and the flat-Earth math both degrade with distance, so past this we move the origin to the player. */
 const REORIGIN_DISTANCE_METERS = 2000;
+/** The shown cube price is re-read after moving this far, or after this long (activity changes prices over time). */
+const COST_REFRESH_DISTANCE_METERS = 30;
+const COST_REFRESH_MILLISECONDS = 20_000;
+/** localStorage key set once the player has closed the controls help, so it only opens by itself on the first visit. */
+const HELP_SEEN_KEY = "our-earth:help-seen";
 /** Wheel events closer together than this count as one notch, so one notch (or a trackpad flick burst) moves one color. */
 const WHEEL_STEP_MILLISECONDS = 90;
 
@@ -24,12 +30,12 @@ type Props = {
   start: WorldStart;
   colorIndex: number;
   displayName: string;
-  bank: TurnBank | null;
+  bank: HeldBank | null;
   onExit: (latitude: number, longitude: number) => void;
   onToast: (message: string) => void;
   onColor: (index: number) => void;
-  onBank: (bank: TurnBank) => void;
-  onNoTurns: (nextTurnAt?: string) => void;
+  onBank: (bank: CreditBank) => void;
+  onNoCredits: () => void;
 };
 
 /** Returns true while the player is typing in a field, so game keys must be ignored. */
@@ -42,11 +48,12 @@ function isTyping(): boolean {
 /**
  * Full-screen first-person p5 WEBGL world for placing cubes. Click to lock the mouse, fly with
  * WASD/Space/Shift (Ctrl to sprint), aim with the center crosshair, left click to place, right click to delete, wheel to
- * change color, G for free client-only ghost blocks, R to report. Loads and polls nearby cubes, shows a
- * minimap and the player's coordinates; Esc brings up a menu with a way back to the globe.
+ * change color, G for free client-only ghost blocks (click one outside ghost mode to build it for real), R to report. Loads and polls nearby cubes, shows a
+ * minimap (click it to go back to the globe) and the player's coordinates. Esc frees the mouse so HUD elements can be clicked;
+ * the ? button opens the controls help, which also opens by itself on the first visit.
  */
 export default function WorldView(props: Props) {
-  const { start, colorIndex, displayName, bank, onExit } = props;
+  const { start, colorIndex, displayName, onExit } = props;
   const wrapper = useRef<HTMLDivElement>(null);
   const canvasHost = useRef<HTMLDivElement>(null);
   const sketchRef = useRef<P5 | null>(null);
@@ -56,14 +63,21 @@ export default function WorldView(props: Props) {
   const [ghostMode, setGhostMode] = useState(false);
   const [hover, setHover] = useState<Cube | null>(null);
   const [coordinates, setCoordinates] = useState({ latitude: start.latitude, longitude: start.longitude });
+  const [cost, setCost] = useState<number | null>(null);
+  const [helpOpen, setHelpOpen] = useState(() => !localStorage.getItem(HELP_SEEN_KEY));
+
+  /** Closes the controls help and remembers that the player has seen it. */
+  const closeHelp = useCallback(() => {
+    localStorage.setItem(HELP_SEEN_KEY, "1");
+    setHelpOpen(false);
+  }, []);
 
   useEffect(() => {
     latest.current = props;
   });
   useEffect(() => {
     worldRef.current.colorIndex = colorIndex;
-    worldRef.current.hasTurns = bank ? bank.turns > 0 : true;
-  }, [colorIndex, bank]);
+  }, [colorIndex]);
 
   useEffect(() => {
     const world = worldRef.current;
@@ -73,6 +87,11 @@ export default function WorldView(props: Props) {
     let lastFullPosition = { east: 0, north: 0 };
     let latestId = 0;
     let busy = false;
+    // Price of a cube around the player (null until the first answer), and where/when it was read.
+    let cost: number | null = null;
+    let costPosition: { east: number; north: number } | null = null;
+    let costFetchedAt = 0;
+    let costBusy = false;
 
     world.onHover = setHover;
 
@@ -121,9 +140,12 @@ export default function WorldView(props: Props) {
       if (isLocked) (document.activeElement as HTMLElement | null)?.blur?.(); // so Space cannot press a focused button
       else world.keys.clear();
     };
-    /** Unlocked: a click on the canvas asks for pointer lock. Locked: right click deletes with any brush; left click deletes with the eraser, otherwise places (a ghost block in ghost mode). */
+    /**
+     * Unlocked: a click on the world (not on a button or HUD element marked data-hud) asks for pointer lock.
+     * Locked: right click deletes with any brush; left click deletes with the eraser, otherwise places (a ghost block in ghost mode).
+     */
     const onMouseDown = (event: MouseEvent) => {
-      if ((event.button !== 0 && event.button !== 2) || (event.target as Element).closest("button")) return;
+      if ((event.button !== 0 && event.button !== 2) || (event.target as Element).closest("button, [data-hud]")) return;
       if (!world.locked) {
         if (event.button === 0) sketchRef.current?.requestPointerLock();
       } else if (event.button === 2 || latest.current.colorIndex === ERASER_INDEX) void removeAimed();
@@ -193,7 +215,27 @@ export default function WorldView(props: Props) {
     void poll();
     const pollTimer = setInterval(poll, CUBE_POLL_MILLISECONDS);
 
-    // Coordinates HUD and re-origin, four times a second.
+    /** Reads the price of a cube at the player's position from the server. ponytail: priced at the player, not the aimed slot (at most 12 m away). */
+    async function refreshCost() {
+      costBusy = true;
+      const origin = world.origin;
+      const { east, north } = world.position;
+      const point = fromLocalMeters(origin, east, north);
+      try {
+        const data = await getJson<CostResponse>(`/api/cost?latitude=${point.latitude}&longitude=${point.longitude}`);
+        if (cancelled) return;
+        cost = data.cost;
+        setCost(data.cost);
+      } catch {
+        // ponytail: silent; retried after COST_REFRESH_MILLISECONDS.
+      } finally {
+        costPosition = world.origin === origin ? { east, north } : null;
+        costFetchedAt = Date.now();
+        costBusy = false;
+      }
+    }
+
+    // Coordinates HUD, re-origin, cube price and whether it is affordable, four times a second.
     const housekeepingTimer = setInterval(() => {
       const { east, north } = world.position;
       if (Math.hypot(east, north) > REORIGIN_DISTANCE_METERS) {
@@ -201,16 +243,31 @@ export default function WorldView(props: Props) {
         world.position = { ...world.position, east: 0, north: 0 };
         world.dirty = true;
         needsFull = true;
+        costPosition = null;
       }
       setCoordinates(fromLocalMeters(world.origin, world.position.east, world.position.north));
+      const movedAway = !costPosition || Math.hypot(east - costPosition.east, north - costPosition.north) > COST_REFRESH_DISTANCE_METERS;
+      if (!costBusy && (movedAway || Date.now() - costFetchedAt > COST_REFRESH_MILLISECONDS)) void refreshCost();
+      const current = latest.current.bank;
+      world.canAfford = cost === null || !current || creditsAt(current, Date.now()) >= cost;
     }, 250);
 
-    /** Returns true (after a toast) when the bank is known to be empty, so the click should not hit the server. */
-    function outOfTurns(): boolean {
+    /** Returns true (after a toast) when the balance is known to be below the local price, so the click should not hit the server. */
+    function outOfCredits(): boolean {
       const { bank: current, onToast: toast } = latest.current;
-      if (!current || current.turns > 0) return false;
-      toast(messageForError(new ApiRequestError("", "no_turns", current.nextTurnAt ?? undefined)));
+      const now = Date.now();
+      if (!current || cost === null || creditsAt(current, now) >= cost) return false;
+      toast(shortOfCreditsMessage(current, cost, now));
       return true;
+    }
+
+    /** Shows the toast for a failed place/remove; on "no_credits" also re-reads the bank and the price, since the local copies were stale. */
+    function reportFailure(error: unknown) {
+      latest.current.onToast(messageForError(error));
+      if (error instanceof ApiRequestError && error.code === "no_credits") {
+        latest.current.onNoCredits();
+        costFetchedAt = 0;
+      }
     }
 
     /** Places a cube in the aimed slot: validates, inserts optimistically, POSTs, and rolls back with a toast on error. */
@@ -220,7 +277,7 @@ export default function WorldView(props: Props) {
       if (!target) return;
       if (target.slot.level >= MAX_BUILD_HEIGHT_CUBES) return toast("Height limit reached!");
       if (!target.valid) return toast("Can't place a cube there");
-      if (outOfTurns()) return;
+      if (outOfCredits()) return;
       const { row, column, level } = target.slot;
       const center = cellCenter(row, column);
       const temporaryId = -Date.now();
@@ -236,11 +293,11 @@ export default function WorldView(props: Props) {
         world.cubes.set(response.cube.id, response.cube);
         world.dirty = true;
         latest.current.onBank(response);
+        costFetchedAt = 0; // this placement counts toward the area's activity, so re-read the price
       } catch (error) {
         world.cubes.delete(temporaryId);
         world.dirty = true;
-        toast(messageForError(error));
-        if (error instanceof ApiRequestError && error.code === "no_turns") latest.current.onNoTurns(error.nextTurnAt);
+        reportFailure(error);
       }
     }
 
@@ -261,7 +318,7 @@ export default function WorldView(props: Props) {
       world.ghostsDirty = true;
     }
 
-    /** Right click: removes the aimed ghost block for free, or deletes the aimed real cube for 1 turn (optimistic, rolled back on error). */
+    /** Right click: removes the aimed ghost block for free, or deletes the aimed real cube for the spot's price (optimistic, rolled back on error). */
     async function removeAimed() {
       const { onToast: toast } = latest.current;
       const cube = world.target?.cube;
@@ -272,7 +329,7 @@ export default function WorldView(props: Props) {
         return;
       }
       if (cube.id < 0) return toast("Wait for that cube to finish placing");
-      if (outOfTurns()) return;
+      if (outOfCredits()) return;
       world.cubes.delete(cube.id);
       world.dirty = true;
       try {
@@ -285,8 +342,7 @@ export default function WorldView(props: Props) {
           world.cubes.set(cube.id, cube);
           world.dirty = true;
         }
-        toast(messageForError(error));
-        if (error instanceof ApiRequestError && error.code === "no_turns") latest.current.onNoTurns(error.nextTurnAt);
+        reportFailure(error);
       }
     }
 
@@ -346,32 +402,36 @@ export default function WorldView(props: Props) {
           {reportable && <span className="muted">R to report</span>}
         </div>
       )}
-      <Minimap worldRef={worldRef} />
+      <Minimap worldRef={worldRef} onClick={backToGlobe} />
       {ghostMode && <div className="panel ghost-badge">Ghost mode</div>}
-      <div className="panel world-coordinates" aria-label="Your coordinates">
+      <div className="panel world-coordinates" aria-label="Your coordinates and the price of a cube here">
         {coordinates.latitude.toFixed(5)}, {coordinates.longitude.toFixed(5)}
+        {cost !== null && <div className="world-cost">{cost.toLocaleString()} credits per cube here</div>}
       </div>
+      {!locked && !helpOpen && <div className="panel play-hint">Click to play</div>}
       {!locked && (
-        <div className="world-overlay">
-          <div className="panel world-menu">
-            <h2>Click to play</h2>
-            <dl className="controls">
-              <dt>Mouse</dt><dd>look around</dd>
-              <dt>W A S D</dt><dd>move</dd>
-              <dt>Space / Shift</dt><dd>fly up / down</dd>
-              <dt>Ctrl</dt><dd>hold to fly faster</dd>
-              <dt>Left click</dt><dd>place a cube (1 turn)</dd>
-              <dt>Right click</dt><dd>delete a cube (1 turn)</dd>
-              <dt>Eraser brush</dt><dd>left click deletes too</dd>
-              <dt>Scroll</dt><dd>change color / eraser</dd>
-              <dt>G</dt><dd>ghost mode (free, only you see them)</dd>
-              <dt>R</dt><dd>report the cube you aim at</dd>
-              <dt>Esc</dt><dd>release the mouse</dd>
-            </dl>
-            <p className="muted">{coordinates.latitude.toFixed(5)}, {coordinates.longitude.toFixed(5)}</p>
-            <button className="panel-button" onClick={backToGlobe}>Back to globe</button>
-          </div>
-        </div>
+        <button className="panel-button icon-button help-button" onClick={() => setHelpOpen(true)} aria-label="Controls help" title="Controls">
+          ?
+        </button>
+      )}
+      {helpOpen && (
+        <Modal title="How to play" onClose={closeHelp}>
+          <dl className="controls">
+            <dt>Mouse</dt><dd>look around</dd>
+            <dt>W A S D</dt><dd>move</dd>
+            <dt>Space / Shift</dt><dd>fly up / down</dd>
+            <dt>Ctrl</dt><dd>hold to fly faster</dd>
+            <dt>Left click</dt><dd>place a cube (costs credits{cost !== null ? `: ${cost.toLocaleString()} here` : ""})</dd>
+            <dt>Right click</dt><dd>delete a cube (same price)</dd>
+            <dt>Eraser brush</dt><dd>left click deletes too</dd>
+            <dt>Scroll</dt><dd>change color / eraser</dd>
+            <dt>G</dt><dd>ghost mode: free blueprint blocks only you see; click one with G off to build it</dd>
+            <dt>R</dt><dd>report the cube you aim at</dd>
+            <dt>Esc</dt><dd>free the mouse to use the buttons</dd>
+            <dt>Minimap</dt><dd>click it to go back to the globe</dd>
+          </dl>
+          <button className="panel-button" onClick={closeHelp}>Got it</button>
+        </Modal>
       )}
     </div>
   );

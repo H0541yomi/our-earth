@@ -1,4 +1,4 @@
-/** Backend self-check: pure logic plus placement and turn-bank rules against a throwaway PGlite database. Run with `pnpm check`. */
+/** Backend self-check: pure logic plus placement, pricing and credit-bank rules against a throwaway PGlite database. Run with `pnpm check`. */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,9 +14,10 @@ async function main() {
   const { cellCenter, cellFor, cellKey, columnForLongitude, neighborKeys, ROWS_PER_BAND } = await import("../lib/grid");
   const { anonymousName, ensureGuest } = await import("../lib/session");
   const { maskProfanity } = await import("../lib/server/chat");
-  const { listCubes, listTops, placeCube, removeCube } = await import("../lib/server/cubes");
-  const { readTurnBank, refundTurn, spendTurn } = await import("../lib/server/turns");
-  const { MAX_TURNS } = await import("../lib/constants");
+  const { listCubes, listTops, placeCube, removeCube, teleportTarget } = await import("../lib/server/cubes");
+  const { creditsPerSecondFor, readCreditBank, refundCredits, spendCredits } = await import("../lib/server/credits");
+  const { activityMultiplier, baseCost, placementCost } = await import("../lib/server/pricing");
+  const { BASE_PLACE_COST, MAX_CREDITS } = await import("../lib/constants");
   const { ApiFailure } = await import("../lib/server/http");
   const { query } = await import("../lib/db");
 
@@ -50,7 +51,15 @@ async function main() {
   const place = (actor: Awaited<ReturnType<typeof newActor>>, latitude: number, longitude: number, level = 0) =>
     placeCube(actor, { latitude, longitude, level, colorIndex: 3 });
 
-  // placement runs with the default (dev) cooldown; the turn bank is exercised directly below with cooldown 30.
+  // pricing: Midtown Manhattan is far pricier than Banff; activity only ever raises the price.
+  const timesSquare = baseCost(40.758, -73.9855);
+  const banff = baseCost(51.178, -115.571);
+  assert.ok(timesSquare > 10 * banff, `Times Square ${timesSquare} vs Banff ${banff}`);
+  assert.ok(banff < BASE_PLACE_COST && timesSquare < MAX_CREDITS);
+  assert.equal(activityMultiplier(0, 0), 1);
+  assert.ok(activityMultiplier(500, 0) === 2 && activityMultiplier(0, 60) === 2);
+
+  // placement spends credits at the default earn rate; the bank itself is exercised directly below.
   const alice = await newActor();
   const bob = await newActor();
   assert.equal(await codeOf(place(alice, 10, 10)), "ok");
@@ -71,41 +80,39 @@ async function main() {
   assert.equal(tops.length, 1);
   assert.equal(tops[0].level, 1);
 
-  // turn bank: cooldown 0 never runs out
+  // credit bank: a rate of 0 seconds per base cost (dev) never runs out
+  const instant = creditsPerSecondFor(0);
   const endless = await newActor();
-  for (let spend = 0; spend < MAX_TURNS + 5; spend += 1) assert.ok(await spendTurn(endless.key, 0));
-  assert.equal((await readTurnBank(endless.key, 0)).turns, MAX_TURNS);
-  assert.equal((await readTurnBank(endless.key, 0)).nextTurnAt, null);
+  for (let spend = 0; spend < 5; spend += 1) assert.ok(await spendCredits(endless.key, MAX_CREDITS, instant));
+  assert.equal((await readCreditBank(endless.key, instant)).credits, MAX_CREDITS);
 
-  // turn bank: cooldown 30 gives 60 spends, the 61st fails, 30 s later one more works
+  // credit bank: starts full, refuses to overdraw, earns BASE_PLACE_COST per 30 s
+  const rate = creditsPerSecondFor(30);
   const spender = await newActor();
-  assert.equal((await readTurnBank(spender.key, 30)).turns, MAX_TURNS);
-  for (let spend = 0; spend < MAX_TURNS; spend += 1) assert.ok(await spendTurn(spender.key, 30), `spend ${spend + 1}`);
-  assert.ok(!(await spendTurn(spender.key, 30)));
-  const empty = await readTurnBank(spender.key, 30);
-  assert.equal(empty.turns, 0);
-  assert.ok(empty.nextTurnAt && Date.parse(empty.nextTurnAt) > Date.now() - 1000);
-  await query("update turn_banks set updated_at = updated_at - interval '30 seconds' where actor_key = $1", [spender.key]);
-  assert.ok(await spendTurn(spender.key, 30));
-  assert.ok(!(await spendTurn(spender.key, 30)));
+  assert.equal((await readCreditBank(spender.key, rate)).credits, MAX_CREDITS);
+  assert.ok(await spendCredits(spender.key, MAX_CREDITS - 50, rate));
+  assert.ok(!(await spendCredits(spender.key, 100, rate)));
+  await query("update credit_banks set updated_at = updated_at - interval '30 seconds' where actor_key = $1", [spender.key]);
+  const earned = (await readCreditBank(spender.key, rate)).credits;
+  assert.ok(earned >= 150 && earned < 151, `earned ${earned}`);
+  assert.ok(await spendCredits(spender.key, 150, rate));
+  assert.ok(!(await spendCredits(spender.key, 100, rate)));
 
-  // turn bank: concurrent spends with one turn left yield exactly one success
-  const lastTurn = await newActor();
-  for (let spend = 0; spend < MAX_TURNS - 1; spend += 1) await spendTurn(lastTurn.key, 30);
-  const concurrent = await Promise.all(Array.from({ length: 5 }, () => spendTurn(lastTurn.key, 30)));
+  // credit bank: concurrent spends that only one can afford yield exactly one success
+  const lastSpend = await newActor();
+  await spendCredits(lastSpend.key, MAX_CREDITS - 1000, rate);
+  const concurrent = await Promise.all(Array.from({ length: 5 }, () => spendCredits(lastSpend.key, 800, rate)));
   assert.equal(concurrent.filter(Boolean).length, 1);
 
-  // turn bank: a refund never exceeds MAX_TURNS (missing row or full bank)
+  // credit bank: a refund never exceeds MAX_CREDITS (missing row or full bank)
   const refunded = await newActor();
-  await refundTurn(refunded.key);
-  await spendTurn(refunded.key, 30);
-  await refundTurn(refunded.key);
-  await refundTurn(refunded.key);
-  assert.equal((await readTurnBank(refunded.key, 30)).turns, MAX_TURNS);
-  assert.equal((await query<{ turns: number }>("select turns from turn_banks where actor_key = $1", [refunded.key]))[0].turns, MAX_TURNS);
+  await refundCredits(refunded.key, 500);
+  await spendCredits(refunded.key, 100, rate);
+  await refundCredits(refunded.key, 5000);
+  assert.equal(Math.round((await readCreditBank(refunded.key, rate)).credits), MAX_CREDITS);
 
-  // dev cooldown is 0, so even a drained cooldown-30 bank can place (placement uses the current cooldown)
-  assert.equal(await codeOf(placeCube(spender, { latitude: 50, longitude: 50, level: 0, colorIndex: 1 })), "ok");
+  // a drained bank cannot place, and the failure leaves no cube behind
+  assert.equal(await codeOf(placeCube(spender, { latitude: 50, longitude: 50, level: 0, colorIndex: 1 })), "no_credits");
 
   // remove: ok, again -> not_found, the freed cell can be placed again, and the cursor feed reports it
   const builder = await newActor();
@@ -122,7 +129,22 @@ async function main() {
   assert.equal(feed.cubes.length, 1);
 
   const live = await query<{ count: number }>("select count(*)::int as count from cubes where removed_at is null");
-  assert.equal(live[0].count, 8);
+  assert.equal(live[0].count, 7);
+
+  // activity: a burst of placements in one ~1 km tile raises its price
+  const before = await placementCost(45.005, 7.005);
+  for (let level = 0; level < 30; level += 1) assert.equal(await codeOf(place(await newActor(), 45.005, 7.005, level)), "ok");
+  const after = await placementCost(45.005, 7.005);
+  assert.ok(after > before, `price ${before} -> ${after}`);
+  assert.equal(await placementCost(45.015, 7.005), before, "the next tile over is unaffected");
+
+  // teleport: hotspot is the tile with the most distinct builders (the 30-player burst above); random is some live cube
+  const hotspot = await teleportTarget(new URLSearchParams({ kind: "hotspot" }));
+  assert.ok(Math.abs(hotspot.latitude - 45.005) < 0.01 && Math.abs(hotspot.longitude - 7.005) < 0.01, `hotspot ${JSON.stringify(hotspot)}`);
+  const random = await teleportTarget(new URLSearchParams({ kind: "random" }));
+  const liveAtRandom = await query("select 1 from cubes where removed_at is null and latitude = $1 and longitude = $2", [random.latitude, random.longitude]);
+  assert.ok(liveAtRandom.length > 0, "random lands on a live cube");
+  assert.equal(await codeOf(teleportTarget(new URLSearchParams({ kind: "nowhere" }))), "invalid");
   console.log("all checks passed");
 }
 

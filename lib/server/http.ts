@@ -9,7 +9,7 @@ export class ApiFailure extends Error {
     public status: number,
     public code: ApiErrorCode,
     message: string,
-    public nextAt?: string, // becomes nextTurnAt for "no_turns", nextAllowedAt otherwise
+    public nextAllowedAt?: string,
   ) {
     super(message);
   }
@@ -22,9 +22,7 @@ export async function handle(run: () => Promise<unknown>): Promise<Response> {
   } catch (error) {
     unstable_rethrow(error); // let Next see its own prerender/dynamic bail-out signals
     if (error instanceof ApiFailure) {
-      const body: ApiError = { error: error.message, code: error.code };
-      if (error.code === "no_turns") body.nextTurnAt = error.nextAt;
-      else body.nextAllowedAt = error.nextAt;
+      const body: ApiError = { error: error.message, code: error.code, nextAllowedAt: error.nextAllowedAt };
       return Response.json(body, { status: error.status });
     }
     console.error(error);

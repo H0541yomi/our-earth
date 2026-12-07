@@ -2,8 +2,8 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { EVENTS_POLL_MILLISECONDS, FEATURES } from "@/lib/constants";
-import { getJson } from "@/lib/client/api";
-import type { EventsResponse, LandmarkRules, Me, TurnBank } from "@/lib/types";
+import { getJson, type HeldBank } from "@/lib/client/api";
+import type { CreditBank, EventsResponse, LandmarkRules, Me } from "@/lib/types";
 import GlobeView, { type FlyTarget } from "./GlobeView";
 import { AccountChip, ChatPanel, EventBanner, Palette, Toasts } from "./Hud";
 import WorldView, { type WorldStart } from "./WorldView";
@@ -13,7 +13,7 @@ import WorldView, { type WorldStart } from "./WorldView";
  * globe's coordinate pick and the landmark Teleport button to the world, and the world's exit back to the globe.
  */
 export default function Game() {
-  const [me, setMe] = useState<Me | null>(null);
+  const [me, setMe] = useState<(Me & HeldBank) | null>(null);
   const [events, setEvents] = useState<EventsResponse | null>(null);
   const [worldStart, setWorldStart] = useState<WorldStart | null>(null);
   const [flyTarget, setFlyTarget] = useState<FlyTarget | null>(null);
@@ -27,9 +27,12 @@ export default function Game() {
     setTimeout(() => setToasts((previous) => previous.filter((entry) => entry.id !== id)), 3500);
   }, []);
 
+  /** Fetches who I am and my credit bank, stamping when it arrived so the balance can tick up locally. */
+  const loadMe = useCallback(() => getJson<Me>("/api/me").then((data) => setMe({ ...data, receivedAt: Date.now() })), []);
+
   useEffect(() => {
-    getJson<Me>("/api/me").then(setMe, () => toast("Could not reach the server"));
-  }, [toast]);
+    loadMe().catch(() => toast("Could not reach the server"));
+  }, [loadMe, toast]);
 
   useEffect(() => {
     if (!FEATURES.events) return;
@@ -51,34 +54,21 @@ export default function Game() {
     setFlyTarget({ latitude, longitude, key: Date.now() });
   }, []);
 
-  /** Keeps the turn bank from a place/remove response on the player. */
+  /** Keeps the credit bank from a place/remove response on the player. */
   const updateBank = useCallback(
-    (bank: TurnBank) =>
+    (bank: CreditBank) =>
       setMe((previous) => previous && {
         ...previous,
-        turns: bank.turns,
-        maxTurns: bank.maxTurns,
-        nextTurnAt: bank.nextTurnAt,
-        cooldownSeconds: bank.cooldownSeconds,
+        credits: bank.credits,
+        maxCredits: bank.maxCredits,
+        creditsPerSecond: bank.creditsPerSecond,
+        receivedAt: Date.now(),
       }),
     [],
   );
 
-  /** Records an empty bank after a "no_turns" error, with the server's next-turn time when it sent one. */
-  const markNoTurns = useCallback(
-    (nextTurnAt?: string) =>
-      setMe((previous) => previous && { ...previous, turns: 0, nextTurnAt: nextTurnAt ?? previous.nextTurnAt }),
-    [],
-  );
-
-  // When the next turn is due, ask the server for the new bank.
-  const nextTurnAt = me?.nextTurnAt ?? null;
-  useEffect(() => {
-    if (!nextTurnAt) return;
-    const delay = Math.max(Date.parse(nextTurnAt) - Date.now(), 0) + 300;
-    const timer = setTimeout(() => getJson<Me>("/api/me").then(setMe, () => {}), delay);
-    return () => clearTimeout(timer);
-  }, [nextTurnAt]);
+  /** After a "no_credits" error the local balance was wrong (say a Rush Hour ended), so re-read it from the server. */
+  const refreshBank = useCallback(() => void loadMe().catch(() => {}), [loadMe]);
 
   return (
     <main className="fill" data-mode={worldStart ? "world" : "globe"}>
@@ -99,7 +89,7 @@ export default function Game() {
           onToast={toast}
           onColor={setColorIndex}
           onBank={updateBank}
-          onNoTurns={markNoTurns}
+          onNoCredits={refreshBank}
         />
       )}
       {FEATURES.names && <AccountChip me={me} />}

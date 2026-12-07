@@ -1,20 +1,17 @@
 /** Thin fetch helpers for the Our Earth API: JSON in/out, errors normalised to ApiRequestError, and user-facing error text. */
 import { CHAT_MAX_LENGTH } from "../constants";
-import type { ApiError, ApiErrorCode } from "../types";
+import type { ApiError, ApiErrorCode, CreditBank } from "../types";
 
 /** An API (or network) failure carrying the contract's error code so callers can pick a toast. */
 export class ApiRequestError extends Error {
   code: ApiErrorCode | "network";
-  /** Arrives with "no_turns": when the next turn is earned. */
-  nextTurnAt?: string;
   /** Arrives with chat "rate_limited": when the player may post again. */
   nextAllowedAt?: string;
 
-  /** Stores the server message plus the machine-readable code and the optional retry times. */
-  constructor(message: string, code: ApiErrorCode | "network", nextTurnAt?: string, nextAllowedAt?: string) {
+  /** Stores the server message plus the machine-readable code and the optional retry time. */
+  constructor(message: string, code: ApiErrorCode | "network", nextAllowedAt?: string) {
     super(message);
     this.code = code;
-    this.nextTurnAt = nextTurnAt;
     this.nextAllowedAt = nextAllowedAt;
   }
 }
@@ -29,7 +26,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
   const data = (await response.json().catch(() => null)) as (T & Partial<ApiError>) | null;
   if (!response.ok) {
-    throw new ApiRequestError(data?.error ?? response.statusText, data?.code ?? "invalid", data?.nextTurnAt, data?.nextAllowedAt);
+    throw new ApiRequestError(data?.error ?? response.statusText, data?.code ?? "invalid", data?.nextAllowedAt);
   }
   return data as T;
 }
@@ -57,10 +54,8 @@ function secondsUntil(isoTime: string | undefined): number | null {
 export function messageForError(error: unknown): string {
   if (!(error instanceof ApiRequestError)) return "Something went wrong";
   switch (error.code) {
-    case "no_turns": {
-      const seconds = secondsUntil(error.nextTurnAt);
-      return seconds ? `Out of turns \u2014 next in ${seconds}s` : "Out of turns";
-    }
+    case "no_credits":
+      return "Not enough credits for this spot";
     case "not_found":
       return "That cube is already gone";
     case "occupied":
@@ -86,4 +81,19 @@ export function messageForError(error: unknown): string {
     case "invalid":
       return error.message || `Invalid input (chat max ${CHAT_MAX_LENGTH} chars)`;
   }
+}
+
+/** A credit bank as the client holds it: the server's numbers plus when they arrived (Date.now()), so the balance can tick up locally. */
+export type HeldBank = CreditBank & { receivedAt: number };
+
+/** Returns the balance a held bank has at time `now` (milliseconds), counting credits earned since it arrived. */
+export function creditsAt(bank: HeldBank, now: number): number {
+  return Math.min(bank.maxCredits, bank.credits + ((now - bank.receivedAt) / 1000) * bank.creditsPerSecond);
+}
+
+/** Returns the "not enough credits" toast for a price: how many are missing and how long until they are earned. */
+export function shortOfCreditsMessage(bank: HeldBank, cost: number, now: number): string {
+  const missing = cost - creditsAt(bank, now);
+  const seconds = Math.ceil(missing / bank.creditsPerSecond);
+  return `Need ${Math.ceil(missing).toLocaleString()} more credits \u2014 ready in ${seconds >= 60 ? `${Math.ceil(seconds / 60)} min` : `${seconds}s`}`;
 }

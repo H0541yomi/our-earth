@@ -39,9 +39,12 @@ export type World = {
   /** KeyboardEvent.code values currently held down. */
   keys: Set<string>;
   colorIndex: number;
-  /** False when the turn bank is known to be empty: the placement preview turns gray. */
-  hasTurns: boolean;
-  /** G toggles it: left click then places free, client-only ghost blocks instead of real cubes. */
+  /** False when the balance is known to be below the local cube price: the placement preview turns gray. */
+  canAfford: boolean;
+  /**
+   * G toggles it: left click then places free, client-only ghost blocks (stacked on each other's faces) instead of real
+   * cubes. With it off, aiming at a ghost targets the ghost's own slot, so a click builds the blueprint for real.
+   */
   ghostMode: boolean;
   /** Client-only scaffolding (never sent to the server), keyed by cellKey. They are Cubes with id 0. */
   ghosts: Map<string, Cube>;
@@ -74,7 +77,7 @@ export function createWorld(origin: LatLng, headingDegrees: number): World {
     locked: false,
     keys: new Set(),
     colorIndex: 5,
-    hasTurns: true,
+    canAfford: true,
     ghostMode: false,
     ghosts: new Map(),
     ghostsDirty: false,
@@ -279,7 +282,10 @@ export function createWorldSketch(world: World, container: HTMLElement) {
     /** Aims the crosshair ray, stores the target on the world and reports hover changes. */
     function updateTarget() {
       const aim = aimAt(world.origin, rayFromCamera(world.position, world.yaw, world.pitch), world.aimBoxes);
-      world.target = aim && { slot: aim.slot, cube: aim.cube, valid: isSlotValid(world, aim.slot) };
+      // Outside ghost mode a ghost is a blueprint: aim at its own slot (ghosts do not make a slot invalid) to build it.
+      const ghost = aim?.cube?.id === 0 && !world.ghostMode ? aim.cube : null;
+      const slot = ghost ? { row: ghost.row, column: ghost.column, level: ghost.level } : aim?.slot;
+      world.target = aim && slot ? { slot, cube: aim.cube, valid: isSlotValid(world, slot) } : null;
       const hovered = aim?.cube && aim.cube.id !== 0 ? aim.cube : null; // ghosts (id 0) have no owner to show
       if ((hovered?.id ?? null) !== world.hoverCubeId) {
         world.hoverCubeId = hovered?.id ?? null;
@@ -362,11 +368,11 @@ export function createWorldSketch(world: World, container: HTMLElement) {
         p.model(world.ghostGeometry);
       }
 
-      // Placement preview: translucent fill; white wireframe (cyan in ghost mode); gray when the slot is invalid or out of turns.
+      // Placement preview: translucent fill; white wireframe (cyan in ghost mode); gray when the slot is invalid or unaffordable.
       // A red outline (cyan for a ghost block) marks the cube a right click would delete.
       const target = world.target;
       if (target) {
-        const ready = target.valid && (world.ghostMode || world.hasTurns);
+        const ready = target.valid && (world.ghostMode || world.canAfford);
         const [x, y, z] = toRenderSpace(slotCenter(world.origin, target.slot));
         p.resetShader();
         p.noLights();

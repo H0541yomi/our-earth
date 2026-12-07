@@ -1,12 +1,13 @@
-/** Cubes: placing and deleting (grid snap, turn bank, and race safety), reading a map box, and stack tops for the map. */
+/** Cubes: placing and deleting (grid snap, credit bank, and race safety), reading a map box, and stack tops for the map. */
 import { MAX_BUILD_HEIGHT_CUBES, PALETTE } from "../constants";
 import { query } from "../db";
 import { cellCenter, cellFor, cellKey } from "../grid";
 import type { Actor } from "../session";
-import type { Cube, CubesResponse, PlaceResponse, RemoveResponse, TopsResponse } from "../types";
+import type { CostResponse, Cube, CubesResponse, PlaceResponse, RemoveResponse, TeleportResponse, TopsResponse } from "../types";
+import { creditsPerSecondFor, readCreditBank, refundCredits, spendCredits } from "./credits";
 import { currentCooldownSeconds } from "./events";
 import { ApiFailure, isRecord, numberParam } from "./http";
-import { readTurnBank, refundTurn, spendTurn } from "./turns";
+import { ACTIVITY_TILE_DEGREES, DAILY_WINDOW_DAYS, HOURLY_WINDOW_HOURS, placementCost } from "./pricing";
 
 const MAX_BOX_SPAN_DEGREES = 0.05;
 const MAX_CUBES_PER_RESPONSE = 5000;
@@ -43,28 +44,40 @@ function parsePlaceRequest(body: unknown) {
   return { latitude, longitude, level: level as number, colorIndex: colorIndex as number };
 }
 
-/**
- * Spends one turn for an actor (using the current cooldown) or throws 429 "no_turns" with when the next turn arrives.
- * Callers must refundTurn if the action it paid for does not happen.
- */
-async function requireTurn(actorKey: string): Promise<void> {
-  const cooldownSeconds = await currentCooldownSeconds();
-  if (await spendTurn(actorKey, cooldownSeconds)) return;
-  const bank = await readTurnBank(actorKey, cooldownSeconds);
-  throw new ApiFailure(429, "no_turns", "no turns left", bank.nextTurnAt ?? undefined);
+/** Returns the current earn rate: the default, or an active Rush Hour's faster one. */
+async function currentCreditsPerSecond(): Promise<number> {
+  return creditsPerSecondFor(await currentCooldownSeconds());
 }
 
 /**
- * Places one cube for an actor: validate, snap to the grid, spend a turn atomically, then insert
- * with a partial unique index guarding the cell. Refunds the turn if the cell was taken. Throws ApiFailure.
+ * Spends the price of one cube at a point for an actor and returns that price, or throws 429 "no_credits".
+ * Callers must refundCredits with the returned price if the action it paid for does not happen.
+ */
+async function requireCredits(actorKey: string, latitude: number, longitude: number): Promise<number> {
+  const cost = await placementCost(latitude, longitude);
+  if (await spendCredits(actorKey, cost, await currentCreditsPerSecond())) return cost;
+  throw new ApiFailure(429, "no_credits", `not enough credits (this spot costs ${cost})`);
+}
+
+/** Handles GET /api/cost: the price of one cube at a point right now. */
+export async function priceAt(search: URLSearchParams): Promise<CostResponse> {
+  const latitude = numberParam(search, "latitude");
+  const longitude = numberParam(search, "longitude");
+  if (Math.abs(latitude) > 90 || Math.abs(longitude) > 180) throw new ApiFailure(400, "invalid", "bad coordinates");
+  return { cost: await placementCost(latitude, longitude) };
+}
+
+/**
+ * Places one cube for an actor: validate, snap to the grid, spend the spot's price atomically, then insert
+ * with a partial unique index guarding the cell. Refunds the credits if the cell was taken. Throws ApiFailure.
  */
 export async function placeCube(actor: Actor, body: unknown): Promise<PlaceResponse> {
   const request = parsePlaceRequest(body);
   if (actor.isBanned) throw new ApiFailure(403, "banned", "you are banned");
   const { row, column } = cellFor(request.latitude, request.longitude);
   const key = cellKey(row, column, request.level);
-  await requireTurn(actor.key);
   const center = cellCenter(row, column);
+  const cost = await requireCredits(actor.key, center.latitude, center.longitude);
   let inserted: { id: number | string; placed_at: Date }[];
   try {
     inserted = await query(
@@ -73,41 +86,70 @@ export async function placeCube(actor: Actor, body: unknown): Promise<PlaceRespo
       [key, row, column, request.level, center.latitude, center.longitude, request.colorIndex, actor.userId, actor.guestToken],
     );
   } catch (error) {
-    await refundTurn(actor.key);
+    await refundCredits(actor.key, cost);
     throw error;
   }
   if (!inserted.length) {
-    await refundTurn(actor.key);
+    await refundCredits(actor.key, cost);
     throw new ApiFailure(409, "occupied", "that spot is taken");
   }
   const cube: Cube = {
     id: Number(inserted[0].id), row, column, level: request.level, latitude: center.latitude, longitude: center.longitude,
     colorIndex: request.colorIndex, creatorName: actor.displayName, placedAt: new Date(inserted[0].placed_at).toISOString(),
   };
-  return { cube, ...(await readTurnBank(actor.key, await currentCooldownSeconds())) };
+  return { cube, ...(await readCreditBank(actor.key, await currentCreditsPerSecond())) };
 }
 
 /**
- * Deletes any live cube (anyone's) for one turn: spends the turn, then soft-deletes it, recording who did it. Refunds the turn
- * and throws 404 "not_found" if the cube is already gone. Throws 400 "invalid" on a bad cubeId.
+ * Deletes any live cube (anyone's) for the price of placing at its spot: spends the credits, then soft-deletes it, recording
+ * who did it. Refunds and throws 404 "not_found" if the cube is already gone. Throws 400 "invalid" on a bad cubeId.
  */
 export async function removeCube(actor: Actor, body: unknown): Promise<RemoveResponse> {
   const cubeId = isRecord(body) ? body.cubeId : undefined;
   if (!Number.isInteger(cubeId) || (cubeId as number) <= 0) throw new ApiFailure(400, "invalid", "cubeId must be a positive integer");
   if (actor.isBanned) throw new ApiFailure(403, "banned", "you are banned");
-  await requireTurn(actor.key);
+  const found = await query<{ latitude: number; longitude: number }>("select latitude, longitude from cubes where id = $1 and removed_at is null", [cubeId]);
+  if (!found.length) throw new ApiFailure(404, "not_found", "that cube is already gone");
+  const cost = await requireCredits(actor.key, found[0].latitude, found[0].longitude);
   let removed: unknown[];
   try {
     removed = await query("update cubes set removed_at = now(), removed_by = $2 where id = $1 and removed_at is null returning id", [cubeId, actor.key]);
   } catch (error) {
-    await refundTurn(actor.key);
+    await refundCredits(actor.key, cost);
     throw error;
   }
   if (!removed.length) {
-    await refundTurn(actor.key);
+    await refundCredits(actor.key, cost); // someone else removed it between the read and the update
     throw new ApiFailure(404, "not_found", "that cube is already gone");
   }
-  return { cubeId: cubeId as number, ...(await readTurnBank(actor.key, await currentCooldownSeconds())) };
+  return { cubeId: cubeId as number, ...(await readCreditBank(actor.key, await currentCreditsPerSecond())) };
+}
+
+/**
+ * Handles GET /api/teleport: a random live cube, or the busiest building spot. "Busiest" is the pricing tile with the most
+ * distinct builders recently (6 hours, else 7 days), and the answer is its newest cube so the visitor lands on fresh work.
+ * ponytail: builders stand in for players (there is no presence tracking); random is a full-table `order by random()`,
+ * switch to `tablesample` if cubes grow past ~1M rows.
+ */
+export async function teleportTarget(search: URLSearchParams): Promise<TeleportResponse> {
+  const kind = search.get("kind");
+  if (kind !== "random" && kind !== "hotspot") throw new ApiFailure(400, "invalid", "kind must be random or hotspot");
+  if (kind === "random") {
+    const rows = await query<TeleportResponse>("select latitude, longitude from cubes where removed_at is null order by random() limit 1");
+    if (rows.length) return { latitude: Number(rows[0].latitude), longitude: Number(rows[0].longitude) };
+  } else {
+    for (const hours of [HOURLY_WINDOW_HOURS, DAILY_WINDOW_DAYS * 24]) {
+      const rows = await query<TeleportResponse>(
+        `select (array_agg(latitude order by placed_at desc))[1] as latitude, (array_agg(longitude order by placed_at desc))[1] as longitude
+         from cubes where placed_at > now() - make_interval(hours => $1) and removed_at is null
+         group by floor(latitude / $2), floor(longitude / $2)
+         order by count(distinct coalesce(user_id::text, guest_token::text)) desc, count(*) desc limit 1`,
+        [hours, ACTIVITY_TILE_DEGREES],
+      );
+      if (rows.length) return { latitude: Number(rows[0].latitude), longitude: Number(rows[0].longitude) };
+    }
+  }
+  throw new ApiFailure(404, "not_found", "nobody has built anything yet");
 }
 
 /** Parses south/west/north/east query params into an ordered box no larger than maxSpan degrees per side. ponytail: no antimeridian wrap. */

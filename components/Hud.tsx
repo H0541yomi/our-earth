@@ -1,8 +1,8 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { CHAT_MAX_LENGTH, CHAT_POLL_MILLISECONDS, PALETTE, ERASER_INDEX } from "@/lib/constants";
-import { getJson, messageForError, postJson } from "@/lib/client/api";
+import { creditsAt, getJson, messageForError, postJson, type HeldBank } from "@/lib/client/api";
 import type {
   ChatMessage,
   ChatResponse,
@@ -11,7 +11,6 @@ import type {
   LandmarkRules,
   Me,
   ReportRequest,
-  TurnBank,
 } from "@/lib/types";
 
 /** Returns Date.now() refreshed on an interval, so countdowns re-render live. */
@@ -57,9 +56,47 @@ export function AccountChip({ me }: { me: Me | null }) {
 }
 
 /**
- * Bottom-center 16-color palette with the turn counter ("57 / 60") on the left; a small ring fills
- * toward the next turn and is hidden while the bank is full.
+ * Centered dialog over a dimmed backdrop, shared by the world's controls help and the globe's navigation. It closes on
+ * Esc, on a backdrop click, or with its close button. The backdrop is marked data-hud so the world never grabs the mouse through it.
  */
+export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+  useEffect(() => {
+    /** Closes the dialog when Esc is pressed. */
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+  return (
+    <div className="modal-backdrop" data-hud onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
+      <div className="panel modal" role="dialog" aria-modal="true" aria-label={title}>
+        <div className="modal-header">
+          <h2>{title}</h2>
+          <button className="icon-button" onClick={onClose} aria-label="Close">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+              <path d="M6 6l12 12M18 6L6 18" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+            </svg>
+          </button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+/** A gold coin: the credits icon next to the balance. */
+function CoinIcon() {
+  return (
+    <svg className="coin" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+      <circle cx="12" cy="12" r="10" fill="#f2c94c" stroke="#b7862a" strokeWidth="1.5" />
+      <circle cx="12" cy="12" r="6.5" fill="none" stroke="#b7862a" strokeWidth="1.2" />
+      <path d="M14.2 9.6a3 3 0 1 0 0 4.8" fill="none" stroke="#8a611a" strokeWidth="1.8" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+/** Bottom-center 16-color palette with the credit balance ("4,230 / 6,000") and a coin icon on the left; the balance ticks up live. */
 export function Palette({
   colorIndex,
   onColor,
@@ -67,29 +104,20 @@ export function Palette({
 }: {
   colorIndex: number;
   onColor: (index: number) => void;
-  bank: TurnBank | null;
+  bank: HeldBank | null;
 }) {
   const now = useNow(200);
-  const nextTurnAt = bank?.nextTurnAt ?? null;
-  const progressing = bank !== null && nextTurnAt !== null && bank.turns < bank.maxTurns;
-  const remainingMilliseconds = progressing ? Math.max(0, Date.parse(nextTurnAt) - now) : 0;
-  const fraction = progressing ? 1 - Math.min(1, remainingMilliseconds / (Math.max(bank.cooldownSeconds, 1) * 1000)) : 0;
-  const circumference = 2 * Math.PI * 17;
+  const credits = bank ? Math.floor(creditsAt(bank, now)) : 0;
   return (
     <div className="panel palette">
       <div
         className="turns"
-        aria-label={bank ? `${bank.turns} of ${bank.maxTurns} turns${progressing ? `, next in ${Math.ceil(remainingMilliseconds / 1000)} seconds` : ""}` : "Loading turns"}
+        aria-label={bank ? `${credits} of ${bank.maxCredits} credits` : "Loading credits"}
       >
-        <svg className={`turns-ring${progressing ? "" : " hidden"}`} viewBox="0 0 40 40" width="28" height="28">
-          <circle cx="20" cy="20" r="17" className="ring-track" />
-          <circle
-            cx="20" cy="20" r="17" className="ring-fill"
-            strokeDasharray={circumference} strokeDashoffset={circumference * (1 - fraction)}
-            transform="rotate(-90 20 20)"
-          />
-        </svg>
-        <span className="turns-count"><strong>{bank ? bank.turns : "-"}</strong> / {bank ? bank.maxTurns : "-"}</span>
+        <CoinIcon />
+        <span className="turns-count">
+          <strong>{bank ? credits.toLocaleString() : "-"}</strong> / {bank ? bank.maxCredits.toLocaleString() : "-"}
+        </span>
       </div>
       <div className="swatches">
         {PALETTE.map((color, index) => (
@@ -105,7 +133,7 @@ export function Palette({
         <button
           className={`swatch eraser${colorIndex === ERASER_INDEX ? " selected" : ""}`}
           onClick={() => onColor(ERASER_INDEX)}
-          aria-label="Eraser: left click deletes a cube (1 turn)"
+          aria-label="Eraser: left click deletes a cube (costs credits)"
           aria-pressed={colorIndex === ERASER_INDEX}
           title="Eraser"
         >

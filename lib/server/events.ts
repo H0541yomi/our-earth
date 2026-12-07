@@ -1,5 +1,5 @@
 /** Events: reading what is active or upcoming, the current placement cooldown, Territory Wars standings, and admin creation. */
-import { PLACE_COOLDOWN_SECONDS } from "../constants";
+import { SECONDS_PER_BASE_COST } from "../constants";
 import { query } from "../db";
 import type { EventsResponse, GameEvent, LeaderboardEntry, TerritoryWarsRules } from "../types";
 import { ApiFailure, isRecord } from "./http";
@@ -11,12 +11,12 @@ function toEvent(row: EventRow): GameEvent {
   return { id: row.id, type: row.type, title: row.title, startsAt: new Date(row.starts_at).toISOString(), endsAt: new Date(row.ends_at).toISOString(), rules: row.rules } as GameEvent;
 }
 
-/** Returns the seconds between placements right now: an active Rush Hour's value if there is one, else the default. */
+/** Returns the seconds it takes to earn one base-cost cube right now: an active Rush Hour's value if there is one, else the default. */
 export async function currentCooldownSeconds(): Promise<number> {
   const rows = await query<{ seconds: number | null }>(
     "select min((rules->>'cooldownSeconds')::double precision) as seconds from events where type = 'rush_hour' and starts_at <= now() and ends_at > now()",
   );
-  return rows[0].seconds === null ? PLACE_COOLDOWN_SECONDS : Number(rows[0].seconds);
+  return rows[0].seconds === null ? SECONDS_PER_BASE_COST : Number(rows[0].seconds);
 }
 
 /** Returns the top 10 creators by live cubes placed inside a Territory Wars box during its time window. */

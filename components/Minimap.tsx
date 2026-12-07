@@ -26,10 +26,11 @@ function zoomForRenderDistance(latitude: number, sidePixels: number): number {
 const RECENTER_MILLISECONDS = 100;
 
 /**
- * Small top-left map for the world: a north-up, non-interactive MapLibre map that follows the player 10 times a second,
- * with the world's loaded cube tops and a player arrow drawn over it on a transparent p5 2D canvas.
+ * Small top-left map for the world: a north-up, non-pannable MapLibre map that follows the player 10 times a second,
+ * with the world's loaded cube tops and a player arrow drawn over it on a transparent p5 2D canvas. Clicking it calls
+ * onClick (back to the globe); clicks on MapLibre's own attribution control are left alone.
  */
-export default function Minimap({ worldRef }: { worldRef: RefObject<World> }) {
+export default function Minimap({ worldRef, onClick }: { worldRef: RefObject<World>; onClick: () => void }) {
   const mapHost = useRef<HTMLDivElement>(null);
   const overlayHost = useRef<HTMLDivElement>(null);
 
@@ -101,7 +102,16 @@ export default function Minimap({ worldRef }: { worldRef: RefObject<World> }) {
   }, [worldRef]);
 
   return (
-    <div className="minimap" aria-hidden="true">
+    <div
+      className="minimap"
+      data-hud
+      role="button"
+      tabIndex={0}
+      aria-label="Back to globe"
+      title="Back to globe"
+      onClick={(event) => !(event.target as Element).closest(".maplibregl-ctrl") && onClick()}
+      onKeyDown={(event) => (event.key === "Enter" || event.key === " ") && onClick()}
+    >
       <div ref={mapHost} style={{ width: "100%", height: "100%" }} />
       <div ref={overlayHost} className="fill overlay" />
     </div>

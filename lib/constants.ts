@@ -3,14 +3,17 @@
 /** Side length of every cube, in meters. Prototype knob; not expected to change in production. */
 export const CUBE_SIDE_METERS = 2;
 
-/**
- * Seconds it takes to earn one turn (outside of events). Placing or deleting a cube costs one turn.
- * DEV MODE: 0 means the turn bank refills instantly. Set back to 30 for launch.
- */
-export const PLACE_COOLDOWN_SECONDS = 0;
+/** Credits a cube costs in an ordinary spot, before the location and activity multipliers (see lib/server/pricing.ts). */
+export const BASE_PLACE_COST = 100;
 
-/** Most turns a player can bank (60 turns = 30 min of waiting at a 30 s cooldown). New players start full. */
-export const MAX_TURNS = 60;
+/**
+ * Seconds it takes to earn BASE_PLACE_COST credits outside of events; credits accrue continuously. A Rush Hour's
+ * cooldownSeconds replaces it. Set to 0 in dev to make the bank refill instantly.
+ */
+export const SECONDS_PER_BASE_COST = 30;
+
+/** Most credits a player can bank: 30 minutes of earning (60 ordinary cubes, about 4 in Midtown Manhattan). New players start full. */
+export const MAX_CREDITS = 6000;
 
 /** Highest stack level allowed; level 0 sits on the ground. */
 export const MAX_BUILD_HEIGHT_CUBES = 100;
@@ -24,7 +27,7 @@ export const CHAT_POLL_MILLISECONDS = 1500;
 export const EVENTS_POLL_MILLISECONDS = 30_000;
 
 /** UI hidden for now (code and API stay in place). Flip to true to bring a feature back. `names`: the player-name chip and cube creator names. */
-export const FEATURES = { chat: false, events: false, search: false, names: false } as const;
+export const FEATURES = { chat: false, events: false, names: false } as const;
 
 /** Chat limits. */
 export const CHAT_MAX_LENGTH = 200;

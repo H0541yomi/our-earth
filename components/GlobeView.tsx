@@ -1,13 +1,14 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type P5 from "p5";
 import * as maplibregl from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
-import { FEATURES } from "@/lib/constants";
-import { getJson } from "@/lib/client/api";
+import { ApiRequestError, getJson, messageForError } from "@/lib/client/api";
 import { drawCellTops, simplifyMapStyle, MAP_STYLE_URL } from "@/lib/client/mapTops";
-import type { CellTop, TopsResponse } from "@/lib/types";
+import { fromLocalMeters } from "@/lib/grid";
+import type { CellTop, TeleportResponse, TopsResponse } from "@/lib/types";
+import { Modal } from "./Hud";
 
 // The bundler cannot follow MapLibre's worker import, so the worker is copied to /public by the postinstall script.
 maplibregl.setWorkerUrl("/maplibre-gl-worker.mjs");
@@ -19,6 +20,8 @@ const REFRESH_MILLISECONDS = 10_000;
 const TOPS_MAX_SPAN_DEGREES = 0.05;
 /** Zoom used when flying to a search result or back from the world. */
 const CLOSE_ZOOM = 17.5;
+/** Teleports land this many meters south of the target, facing north, so the player starts looking at the cubes instead of inside them. */
+const TELEPORT_STANDOFF_METERS = 12;
 
 /** Returns true if the user asked the OS for reduced motion. */
 function prefersReducedMotion(): boolean {
@@ -37,8 +40,9 @@ type Props = {
 
 /**
  * The globe screen: a MapLibre map in globe projection with a light, Google-Maps-like OpenStreetMap style
- * (no keys), a transparent p5 overlay that shows the top cube of every grid cell once zoomed in, a Nominatim search box, and two ways to pick coordinates for the world: drag the avatar chip onto
- * a point or press "Enter here" for the screen center.
+ * (no keys), a transparent p5 overlay that shows the top cube of every grid cell once zoomed in, a drag-to-enter pin, and
+ * a map button that opens navigation: teleport into the world at a random cube or the busiest building spot, or search
+ * a place on Nominatim and fly the globe there.
  */
 export default function GlobeView({ active, flyTarget, onDropAvatar, onToast }: Props) {
   const mapContainer = useRef<HTMLDivElement>(null);
@@ -51,6 +55,9 @@ export default function GlobeView({ active, flyTarget, onDropAvatar, onToast }: 
   const [dragPoint, setDragPoint] = useState<{ x: number; y: number } | null>(null);
   const searchingRef = useRef(false);
   const [query, setQuery] = useState("");
+  const [navigationOpen, setNavigationOpen] = useState(false);
+  const [teleporting, setTeleporting] = useState(false);
+  const closeNavigation = useCallback(() => setNavigationOpen(false), []);
 
   useEffect(() => {
     toastRef.current = onToast;
@@ -148,6 +155,22 @@ export default function GlobeView({ active, flyTarget, onDropAvatar, onToast }: 
     };
   }, []);
 
+  /** Asks the server for a random cube or the current hotspot and enters the world just south of it, facing it. */
+  async function teleport(kind: "random" | "hotspot") {
+    if (teleporting) return;
+    setTeleporting(true);
+    try {
+      const target = await getJson<TeleportResponse>(`/api/teleport?kind=${kind}`);
+      const standing = fromLocalMeters(target, 0, -TELEPORT_STANDOFF_METERS);
+      setNavigationOpen(false);
+      onDropAvatar(standing.latitude, standing.longitude);
+    } catch (error) {
+      onToast(error instanceof ApiRequestError && error.code === "not_found" ? "Nobody has built anything yet" : messageForError(error));
+    } finally {
+      setTeleporting(false);
+    }
+  }
+
   /** Looks the search text up on OpenStreetMap Nominatim and flies there. Runs only on submit, never as autocomplete (usage policy). */
   async function search(event: React.FormEvent) {
     event.preventDefault();
@@ -158,6 +181,7 @@ export default function GlobeView({ active, flyTarget, onDropAvatar, onToast }: 
       const response = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(query.trim())}`);
       const [match] = (await response.json()) as { lat: string; lon: string }[];
       if (!match) throw new Error("not found");
+      setNavigationOpen(false);
       map.flyTo({ center: [Number(match.lon), Number(match.lat)], zoom: CLOSE_ZOOM, duration: prefersReducedMotion() ? 0 : 2500 });
     } catch {
       onToast("Place not found");
@@ -205,15 +229,33 @@ export default function GlobeView({ active, flyTarget, onDropAvatar, onToast }: 
         <div ref={mapContainer} style={{ width: "100%", height: "100%" }} />
       </div>
       <div ref={overlayContainer} className="fill overlay" />
-      {active && FEATURES.search && (
-        <form className="panel search" onSubmit={search}>
-          <input
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="Search a place"
-            aria-label="Search a place"
-          />
-        </form>
+      {active && (
+        <button className="panel-button icon-button navigation-button" onClick={() => setNavigationOpen(true)} aria-label="Navigate" title="Navigate">
+          <MapIcon />
+        </button>
+      )}
+      {active && navigationOpen && (
+        <Modal title="Go somewhere" onClose={closeNavigation}>
+          <div className="navigation-options">
+            <button className="panel-button" disabled={teleporting} onClick={() => teleport("random")}>
+              <strong>Random spot</strong>
+              <span className="muted">Teleport to somewhere people have built</span>
+            </button>
+            <button className="panel-button" disabled={teleporting} onClick={() => teleport("hotspot")}>
+              <strong>Hotspot</strong>
+              <span className="muted">Teleport to where the most players are building</span>
+            </button>
+          </div>
+          <form onSubmit={search}>
+            <input
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="Search a place and press Enter"
+              aria-label="Search a place"
+              autoFocus
+            />
+          </form>
+        </Modal>
       )}
       {active && canDrop && (
         <div className="enter-dock">
@@ -235,6 +277,18 @@ export default function GlobeView({ active, flyTarget, onDropAvatar, onToast }: 
         </div>
       )}
     </div>
+  );
+}
+
+/** A folded-map icon for the navigation button. */
+function MapIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+      <path
+        d="M3 6.5l6-2.5 6 2.5 6-2.5v13.5l-6 2.5-6-2.5-6 2.5Z M9 4v13.5 M15 6.5V20"
+        fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round"
+      />
+    </svg>
   );
 }
 
