@@ -229,13 +229,17 @@ function expireGhosts(world: World, now: number) {
   }
 }
 
-/** Returns the fog hooks for p5's built-in shaders: a camera-space distance varying and a mix toward the horizon color. */
-function fogHooks(vertexType: "Vertex" | "StrokeVertex") {
+/**
+ * Returns the fog hooks for p5's built-in shaders: a varying with the horizontal distance from the eye (height is ignored,
+ * so looking down from above is not fogged) and a mix toward the horizon color. `eye` gives the eye's render-space [x, z].
+ */
+function fogHooks(vertexType: "Vertex" | "StrokeVertex", eye: () => [number, number]) {
   const [red, green, blue] = HORIZON_COLOR.map((channel) => (channel / 255).toFixed(4));
   return {
+    uniforms: { "vec2 uFogEye": eye },
     vertexDeclarations: "out float vFogDistance;",
     fragmentDeclarations: "in float vFogDistance;",
-    [`${vertexType} getCameraInputs`]: `(${vertexType} inputs) { vFogDistance = length(inputs.position); return inputs; }`,
+    [`${vertexType} getWorldInputs`]: `(${vertexType} inputs) { vFogDistance = length(inputs.position.xz - uFogEye); return inputs; }`,
     "vec4 getFinalColor": `(vec4 color, vec2 texCoord) {
       float fog = 1.0 - exp(-pow(vFogDistance / ${FOG_DISTANCE_METERS.toFixed(1)}, 2.0));
       color.rgb = mix(color.rgb, vec3(${red}, ${green}, ${blue}), fog);
@@ -537,8 +541,12 @@ export function createWorldSketch(world: World, container: HTMLElement) {
       p.pixelDensity(Math.min(window.devicePixelRatio || 1, 2));
       p.createCanvas(container.clientWidth, container.clientHeight, p.WEBGL);
       p.linePerspective(false); // line width in screen pixels, not meters
-      fillShader = p.baseMaterialShader().modify(fogHooks("Vertex"));
-      strokeShader = p.baseStrokeShader().modify(fogHooks("StrokeVertex"));
+      const fogEye = (): [number, number] => {
+        const [x, , z] = toRenderSpace(world.position);
+        return [x, z];
+      };
+      fillShader = p.baseMaterialShader().modify(fogHooks("Vertex", fogEye));
+      strokeShader = p.baseStrokeShader().modify(fogHooks("StrokeVertex", fogEye));
       buildSky();
       buildGrid();
     };
