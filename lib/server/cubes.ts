@@ -182,7 +182,7 @@ export function parseBox(search: URLSearchParams, maxSpan = Infinity) {
 
 /**
  * Handles GET /api/cubes: live cubes in a small box, only newer than `since` when given, plus recently removed ids, plus
- * (with ghosts=1) live ghost blocks other than the viewer's own (`viewerKey`, null for a visitor without a cookie).
+ * (with ghosts=1) live ghost blocks, details only above `ghostsSince` (`viewerKey` marks the viewer's own; null for a visitor without a cookie).
  */
 export async function listCubes(search: URLSearchParams, viewerKey: string | null = null): Promise<CubesResponse> {
   const { south, west, north, east } = parseBox(search, MAX_BOX_SPAN_DEGREES);
@@ -205,8 +205,16 @@ export async function listCubes(search: URLSearchParams, viewerKey: string | nul
            and latitude between $1 and $3 and longitude between $2 and $4`,
           [south, west, north, east],
         );
+  const ghostsSince = Number(search.get("ghostsSince") ?? 0);
+  if (!Number.isInteger(ghostsSince) || ghostsSince < 0) throw new ApiFailure(400, "invalid", "ghostsSince must be a non-negative integer");
   const ghosts = search.get("ghosts") === "1" ? await listGhosts({ south, west, north, east }, viewerKey) : undefined;
-  return { cubes, latestId, removedIds: removed.map((row) => Number(row.id)), ghosts };
+  return {
+    cubes, latestId, removedIds: removed.map((row) => Number(row.id)),
+    ...(ghosts && {
+      ghosts: ghosts.filter((ghost) => ghost.id > ghostsSince),
+      liveGhosts: ghosts.map((ghost): [number, number] => [ghost.id, Math.round(ghost.ageMilliseconds)]),
+    }),
+  };
 }
 
 /** Handles GET /api/tops: the highest live cube of every grid cell in a small box, for the zoomed-in map view. */

@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import type { Ghost } from "../lib/types";
 
 const directory = mkdtempSync(join(tmpdir(), "our-earth-check-"));
 process.env.PGLITE_DIR = directory;
@@ -252,6 +253,8 @@ async function main() {
   assert.deepEqual((await ghostsSeenBy(ghostViewer.key)).map((ghost) => ghost.mine), [false]);
   assert.equal((await ghostsSeenBy(null)).length, 1, "a visitor without a cookie sees shared ghosts");
   assert.equal((await listCubes(new URLSearchParams({ ...ghostBox, ghosts: "0" }))).ghosts, undefined);
+  const delta = await listCubes(new URLSearchParams({ ...ghostBox, ghostsSince: String(shared.id) }), ghostViewer.key);
+  assert.deepEqual([delta.ghosts, delta.liveGhosts?.map(([id]) => id)], [[], [shared.id]], "a delta lists ids only for known ghosts");
   await removeGhost(ghostViewer, { ghostId: shared.id });
   assert.equal((await ghostsSeenBy(ghostViewer.key)).length, 1, "someone else cannot remove it");
   await removeGhost(ghostOwner, { ghostId: shared.id });
@@ -299,21 +302,26 @@ async function main() {
     [[false, false], [true, false], [true, true]],
   );
   const world = createWorld({ latitude: 70, longitude: 70 }, 0);
+  /** Merges a full ghost list, the way a poll without ghostsSince arrives. */
+  const mergeGhosts = (ghosts: Ghost[], now: number) =>
+    mergeForeignGhosts(world, ghosts.map((ghost): [number, number] => [ghost.id, ghost.ageMilliseconds]), ghosts, now);
   world.ghosts.set(cellKey(1, 1, 0), fresh);
   const foreign = { id: 9, row: 2, column: 2, level: 0, latitude: 70, longitude: 70, colorIndex: 3, ageMilliseconds: 4000, creatorName: "Ada", mine: false };
-  mergeForeignGhosts(world, [foreign], 10_000);
+  mergeGhosts([foreign], 10_000);
   assert.equal(world.ghosts.get(cellKey(2, 2, 0))?.placedAt, 6000, "age is converted to the local clock");
   assert.equal(world.ghosts.get(cellKey(2, 2, 0))?.cube.creatorName, "Ada", "the builder's name comes along");
-  mergeForeignGhosts(world, [], 11_000);
+  mergeGhosts([], 11_000);
   assert.ok(!world.ghosts.has(cellKey(2, 2, 0)) && world.ghosts.has(cellKey(1, 1, 0)), "gone from the server = gone; mine untouched");
   world.occupied.add(cellKey(2, 2, 0));
-  mergeForeignGhosts(world, [foreign], 12_000);
+  mergeGhosts([foreign], 12_000);
   assert.ok(!world.ghosts.has(cellKey(2, 2, 0)), "a real cube in the slot wins");
   world.occupied.delete(cellKey(2, 2, 0));
-  mergeForeignGhosts(world, [foreign], 12_000);
-  mergeForeignGhosts(world, [{ ...foreign, ageMilliseconds: 500 }], 13_000);
+  mergeGhosts([foreign], 12_000);
+  mergeGhosts([{ ...foreign, ageMilliseconds: 500 }], 13_000);
   assert.equal(world.ghosts.get(cellKey(2, 2, 0))?.placedAt, 12_500, "a restarted foreign ghost gets its new age");
-  mergeForeignGhosts(world, [{ ...foreign, id: 10, row: 3, mine: true }], 14_000);
+  mergeForeignGhosts(world, [[9, 1000]], [], 15_000);
+  assert.equal(world.ghosts.get(cellKey(2, 2, 0))?.placedAt, 14_000, "a delta poll updates ages without details");
+  mergeGhosts([{ ...foreign, id: 10, row: 3, mine: true }], 14_000);
   assert.equal(world.ghosts.get(cellKey(3, 2, 0))?.mine, true, "my own ghosts come back after a reload");
 
   // structure refresh: my ghosts joined to the new block through my ghosts or real cubes restart; theirs and detached ones do not

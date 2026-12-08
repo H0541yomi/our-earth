@@ -132,6 +132,8 @@ export default function WorldView(props: Props) {
     let latestId = 0;
     let busy = false;
     let pollCount = 0;
+    let latestGhostId = 0;
+    let ghostsFullAt = 0;
     // Price of a cube around the player (null until the first answer), and where/when it was read.
     let cost: number | null = null;
     let costPosition: { east: number; north: number } | null = null;
@@ -251,10 +253,13 @@ export default function WorldView(props: Props) {
       const northEdge = fromLocalMeters(origin, east, north + CUBE_LOAD_RADIUS_METERS).latitude;
       const west = fromLocalMeters(origin, east - CUBE_LOAD_RADIUS_METERS, north).longitude;
       const eastEdge = fromLocalMeters(origin, east + CUBE_LOAD_RADIUS_METERS, north).longitude;
+      const withGhosts = world.ghostVisibility !== "none" && pollCount++ % GHOST_POLL_EVERY === 0;
+      // ponytail: ghost details are re-sent in full every 30 s / on a cube full refresh, which also heals any ghost a delta missed.
+      const fullGhosts = full || Date.now() - ghostsFullAt > FULL_REFRESH_MILLISECONDS;
       try {
         const data = await getJson<CubesResponse>(
           `/api/cubes?south=${south}&west=${west}&north=${northEdge}&east=${eastEdge}${full ? "" : `&since=${latestId}`}` +
-            (world.ghostVisibility !== "none" && pollCount++ % GHOST_POLL_EVERY === 0 ? "&ghosts=1" : ""),
+            (withGhosts ? `&ghosts=1${fullGhosts ? "" : `&ghostsSince=${latestGhostId}`}` : ""),
         );
         if (cancelled || world.origin !== origin) return; // origin moved mid-request; next tick refetches
         if (full) {
@@ -267,7 +272,11 @@ export default function WorldView(props: Props) {
         for (const id of data.removedIds) world.cubes.delete(id);
         for (const cube of data.cubes) world.cubes.set(cube.id, cube);
         if (data.cubes.length > 0 || data.removedIds.length > 0) world.dirty = true;
-        if (data.ghosts) mergeForeignGhosts(world, data.ghosts, Date.now());
+        if (data.ghosts && data.liveGhosts) {
+          mergeForeignGhosts(world, data.liveGhosts, data.ghosts, Date.now());
+          for (const [id] of data.liveGhosts) latestGhostId = Math.max(latestGhostId, id);
+          if (fullGhosts) ghostsFullAt = Date.now();
+        }
         latestId = data.latestId;
       } catch {
         // ponytail: polling errors are silent; the next tick retries.

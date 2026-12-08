@@ -53,7 +53,11 @@ export type Ghost = {
  * removedIds: ids removed (by players or moderation) in the last 60 s when `since` is given (empty without `since`).
  * ghosts: with `ghosts=1`, every live ghost block in the box except the caller's own (absent otherwise).
  */
-export type CubesResponse = { cubes: Cube[]; latestId: number; removedIds: number[]; ghosts?: Ghost[] };
+/**
+ * With ghosts=1: `liveGhosts` is [id, ageMilliseconds] for every live ghost in the box (for ages and removals), and `ghosts`
+ * has full details only for ids above `ghostsSince` (all of them without it), so polls stay small.
+ */
+export type CubesResponse = { cubes: Cube[]; latestId: number; removedIds: number[]; ghosts?: Ghost[]; liveGhosts?: [number, number][] };
 
 /**
  * POST /api/ghosts with a PlaceRequest body: shares a free ghost block for GHOST_LIFETIME_SECONDS. Responds with its id;

@@ -186,23 +186,24 @@ export function refreshConnectedGhosts(world: World, slot: Slot, now: number): n
  * gone (expired, removed, or their builder went offline), and skips slots a real cube fills. The player's own local
  * ghosts are never dropped here; they expire locally.
  */
-export function mergeForeignGhosts(world: World, ghosts: Ghost[], now: number) {
-  const listed = new Set(ghosts.map((ghost) => ghost.id));
+export function mergeForeignGhosts(world: World, liveGhosts: [number, number][], newGhosts: Ghost[], now: number) {
+  const ages = new Map(liveGhosts);
   for (const [key, entry] of world.ghosts) {
-    if (!entry.mine && (entry.serverId === null || !listed.has(entry.serverId))) {
-      world.ghosts.delete(key);
-      world.ghostsDirty = true;
+    const age = entry.serverId === null ? undefined : ages.get(entry.serverId);
+    if (age === undefined) {
+      if (!entry.mine) {
+        world.ghosts.delete(key);
+        world.ghostsDirty = true;
+      }
+      continue;
     }
+    const placedAt = now - age;
+    if (Math.abs(placedAt - entry.placedAt) > 1000) world.ghostsDirty = true; // restarted by its owner: rebatch
+    entry.placedAt = placedAt;
   }
-  for (const ghost of ghosts) {
+  for (const ghost of newGhosts) {
     const key = cellKey(ghost.row, ghost.column, ghost.level);
-    const known = world.ghosts.get(key);
-    if (known && known.serverId === ghost.id) {
-      const placedAt = now - ghost.ageMilliseconds;
-      if (Math.abs(placedAt - known.placedAt) > 1000) world.ghostsDirty = true; // restarted by its owner: rebatch
-      known.placedAt = placedAt;
-    }
-    if (known || world.occupied.has(key)) continue;
+    if (world.ghosts.has(key) || world.occupied.has(key)) continue;
     world.ghosts.set(key, {
       cube: {
         id: 0, row: ghost.row, column: ghost.column, level: ghost.level, latitude: ghost.latitude, longitude: ghost.longitude,
