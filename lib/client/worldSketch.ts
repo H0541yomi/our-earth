@@ -129,6 +129,8 @@ const GHOST_FILL_ALPHA = 85;
 const GHOST_FADE_SECONDS = 5;
 /** Ghost outlines are bars this thick (meters, 3% of a cube side), so they thicken up close like the cube itself. */
 const GHOST_EDGE_METERS = 0.06;
+/** Ghost meshes are built per cube of this many slots a side, so placing one ghost rebuilds at most this³ ghosts, not all. */
+const GHOST_CHUNK_CELLS = 4;
 const GHOST_LIFETIME_MILLISECONDS = GHOST_LIFETIME_SECONDS * 1000;
 
 /** Returns a palette color's red, green and blue channels (0-255). */
@@ -274,9 +276,13 @@ export function createWorldSketch(world: World, container: HTMLElement) {
     let gridGeometry: P5.Geometry;
     let fillShader: P5.Shader;
     let strokeShader: P5.Shader;
-    let ghostOutlines: P5.Geometry | null = null;
-    // Fills of the ghosts that were not fading when the meshes were built; the rest are drawn one by one as they fade.
-    let ghostFills: P5.Geometry | null = null;
+    /**
+     * Ghost meshes per GHOST_CHUNK_CELLS³ chunk of slots, keyed by chunk. `signature` lists the chunk's ghosts, so a change
+     * rebuilds only the chunks it touched. `fills` holds the ghosts that were not fading at build time; the rest are drawn
+     * one by one as they fade.
+     */
+    let ghostChunks = new Map<string, { signature: string; outlines: P5.Geometry; fills: P5.Geometry | null }>();
+    let ghostChunksOrigin = world.origin;
     let batchedGhosts = new Set<GhostBlock>();
     /** Date.now() at which the first batched ghost starts to fade, so the meshes must be rebuilt without it. */
     let batchedUntil = Infinity;
@@ -367,40 +373,84 @@ export function createWorldSketch(world: World, container: HTMLElement) {
     }
 
     /**
-     * Builds the batched ghost meshes: every visible ghost's 12 edges as thin bars in its color (bars, not p5 strokes,
-     * which are a fixed pixel width, so the outline keeps its thickness relative to the cube at any distance), and the
-     * translucent fills of the ghosts that are not fading yet. Batching keeps thousands of ghosts to two draws a frame.
-     * ponytail: rebuilt whenever ghosts change, which costs ~12 boxes per ghost; build per-area chunks if 2,000-ghost
-     * structures make placing stutter.
+     * Updates the batched ghost meshes: per chunk, every visible ghost's 12 edges as thin bars in its color (bars, not p5
+     * strokes, which are a fixed pixel width, so the outline keeps its thickness relative to the cube at any distance), and
+     * the translucent fills of the ghosts that are not fading yet. Only chunks whose ghosts changed are rebuilt, because
+     * p5's buildGeometry costs ~13 boxes per ghost and rebuilding every ghost on each placement stuttered.
      */
     function rebuildGhostMeshes(now: number) {
-      if (ghostOutlines) p.freeGeometry(ghostOutlines);
-      if (ghostFills) p.freeGeometry(ghostFills);
-      ghostOutlines = null;
-      ghostFills = null;
-      const fadeStart = (ghost: GhostBlock) => ghost.placedAt + GHOST_LIFETIME_MILLISECONDS - GHOST_FADE_SECONDS * 1000;
-      const steady = world.ghostBoxes.filter(({ ghost }) => fadeStart(ghost) > now);
-      batchedGhosts = new Set(steady.map(({ ghost }) => ghost));
-      batchedUntil = Math.min(Infinity, ...steady.map(({ ghost }) => fadeStart(ghost)));
-      if (steady.length > 0) {
-        ghostFills = p.buildGeometry(() => {
-          p.noStroke();
-          for (const { box, ghost } of steady) {
-            const [red, green, blue] = paletteRgb(ghost.cube.colorIndex);
-            p.push();
-            p.translate(...boxCenter(box));
-            p.fill(red, green, blue, GHOST_FILL_ALPHA);
-            p.box(CUBE_SIDE_METERS);
-            p.pop();
-          }
-        });
+      if (ghostChunksOrigin !== world.origin) {
+        // Boxes are relative to the origin, so a recenter moves every ghost.
+        freeGhostChunks();
+        ghostChunksOrigin = world.origin;
       }
-      if (world.ghostBoxes.length === 0) return;
+      const fadeStart = (ghost: GhostBlock) => ghost.placedAt + GHOST_LIFETIME_MILLISECONDS - GHOST_FADE_SECONDS * 1000;
+      batchedGhosts = new Set();
+      batchedUntil = Infinity;
+      const groups = new Map<string, World["ghostBoxes"]>();
+      for (const entry of world.ghostBoxes) {
+        const start = fadeStart(entry.ghost);
+        if (start > now) {
+          batchedGhosts.add(entry.ghost);
+          batchedUntil = Math.min(batchedUntil, start);
+        }
+        const { row, column, level } = entry.ghost.cube;
+        const chunkKey = [row, column, level].map((cell) => Math.floor(cell / GHOST_CHUNK_CELLS)).join(",");
+        const group = groups.get(chunkKey);
+        if (group) group.push(entry);
+        else groups.set(chunkKey, [entry]);
+      }
+      const nextChunks: typeof ghostChunks = new Map();
+      for (const [chunkKey, entries] of groups) {
+        const signature = entries
+          .map(({ ghost }) => `${cellKey(ghost.cube.row, ghost.cube.column, ghost.cube.level)}/${ghost.cube.colorIndex}/${batchedGhosts.has(ghost) ? 1 : 0}`)
+          .join(" ");
+        const known = ghostChunks.get(chunkKey);
+        if (known?.signature === signature) {
+          nextChunks.set(chunkKey, known);
+          continue;
+        }
+        const steady = entries.filter(({ ghost }) => batchedGhosts.has(ghost));
+        nextChunks.set(chunkKey, { signature, outlines: buildGhostOutlines(entries), fills: steady.length > 0 ? buildGhostFills(steady) : null });
+      }
+      for (const [chunkKey, chunk] of ghostChunks) if (nextChunks.get(chunkKey) !== chunk) freeGhostChunk(chunk);
+      ghostChunks = nextChunks;
+    }
+
+    /** Frees every ghost chunk mesh (GPU buffers included). */
+    function freeGhostChunks() {
+      for (const chunk of ghostChunks.values()) freeGhostChunk(chunk);
+      ghostChunks = new Map();
+    }
+
+    /** Frees one ghost chunk's meshes. */
+    function freeGhostChunk(chunk: { outlines: P5.Geometry; fills: P5.Geometry | null }) {
+      p.freeGeometry(chunk.outlines);
+      if (chunk.fills) p.freeGeometry(chunk.fills);
+    }
+
+    /** Builds one mesh of translucent fills for some ghosts. */
+    function buildGhostFills(entries: World["ghostBoxes"]): P5.Geometry {
+      return p.buildGeometry(() => {
+        p.noStroke();
+        for (const { box, ghost } of entries) {
+          const [red, green, blue] = paletteRgb(ghost.cube.colorIndex);
+          p.push();
+          p.translate(...boxCenter(box));
+          p.fill(red, green, blue, GHOST_FILL_ALPHA);
+          p.box(CUBE_SIDE_METERS);
+          p.pop();
+        }
+      });
+    }
+
+    /** Builds one mesh of solid outline bars (12 per cube, in the ghost's color) for some ghosts. */
+    function buildGhostOutlines(entries: World["ghostBoxes"]): P5.Geometry {
       const half = CUBE_SIDE_METERS / 2;
       const length = CUBE_SIDE_METERS + GHOST_EDGE_METERS; // overlap at the corners so they look closed
-      ghostOutlines = p.buildGeometry(() => {
+      return p.buildGeometry(() => {
         p.noStroke();
-        for (const { box, ghost } of world.ghostBoxes) {
+        for (const { box, ghost } of entries) {
           p.fill(PALETTE[ghost.cube.colorIndex] ?? "#888888");
           const center = boxCenter(box);
           // For each axis, four bars run along it at the (±half, ±half) corners of the other two axes.
@@ -434,8 +484,9 @@ export function createWorldSketch(world: World, container: HTMLElement) {
      */
     function drawGhosts(now: number) {
       if (now >= batchedUntil) world.ghostsDirty = true;
-      if (ghostOutlines) p.model(ghostOutlines);
-      if (ghostFills) p.model(ghostFills);
+      // All outlines before any translucent fill, so a fill never hides another chunk's outline behind it.
+      for (const chunk of ghostChunks.values()) p.model(chunk.outlines);
+      for (const chunk of ghostChunks.values()) if (chunk.fills) p.model(chunk.fills);
       p.noStroke();
       for (const { box, ghost } of world.ghostBoxes) {
         if (batchedGhosts.has(ghost)) continue;
