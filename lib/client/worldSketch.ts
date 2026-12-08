@@ -4,7 +4,7 @@
  * every frame, so the React component only mutates data and never touches p5 drawing.
  */
 import type P5 from "p5";
-import { CUBE_SIDE_METERS, ERASER_INDEX, GHOST_LIFETIME_SECONDS, MAX_BUILD_HEIGHT_CUBES, PALETTE } from "../constants";
+import { CUBE_SIDE_METERS, GHOST_LIFETIME_SECONDS, MAX_BUILD_HEIGHT_CUBES, PALETTE } from "../constants";
 import { cellCenter, cellFor, cellKey, toLocalMeters, type LatLng } from "../grid";
 import type { Cube, Ghost } from "../types";
 import {
@@ -62,7 +62,8 @@ export type World = {
   ghostsDirty: boolean;
   /** What the crosshair is aiming at, refreshed every frame. */
   target: Target | null;
-  hoverCubeId: number | null;
+  /** What the crosshair last reported hovering: "c<id>" for a real cube, "g<cellKey>" for a ghost, null for nothing. */
+  hoverKey: string | null;
   onHover: (cube: Cube | null) => void;
   /** Derived from cubes + origin when dirty. */
   boxes: Box[];
@@ -94,7 +95,7 @@ export function createWorld(origin: LatLng, headingDegrees: number, ghostVisibil
     ghostVisibility,
     ghostsDirty: false,
     target: null,
-    hoverCubeId: null,
+    hoverKey: null,
     onHover: () => {},
     boxes: [],
     aimBoxes: [],
@@ -123,9 +124,11 @@ const GROUND_COLOR = [228, 232, 236] as const;
 const GRID_COLOR = [150, 160, 172] as const;
 const EDGE_COLOR = [20, 20, 24] as const;
 const GHOST_EDGE_COLOR = [170, 235, 255] as const;
-/** Ghost fill opacity (0-255) while fresh; ghosts fade linearly to nothing over their last GHOST_FADE_SECONDS. */
+/** Ghost fill opacity (0-255) while fresh; the fill fades linearly to nothing over the last GHOST_FADE_SECONDS (the outline does not). */
 const GHOST_FILL_ALPHA = 85;
 const GHOST_FADE_SECONDS = 5;
+/** Ghost outlines are bars this thick (meters, 3% of a cube side), so they thicken up close like the cube itself. */
+const GHOST_EDGE_METERS = 0.06;
 const GHOST_LIFETIME_MILLISECONDS = GHOST_LIFETIME_SECONDS * 1000;
 
 /** Returns a palette color's red, green and blue channels (0-255). */
@@ -145,9 +148,43 @@ export function ghostOpacity(ghost: GhostBlock, now: number): number {
   return Math.min(1, Math.max(0, remainingSeconds / GHOST_FADE_SECONDS));
 }
 
+/** The 26 neighbors of a slot: blocks that touch at all (face, edge or just a corner) count as one connected structure. */
+const NEIGHBOR_STEPS = [-1, 0, 1].flatMap((rowStep) =>
+  [-1, 0, 1].flatMap((columnStep) => [-1, 0, 1].map((levelStep) => [rowStep, columnStep, levelStep] as const)),
+).filter((step) => step.some((part) => part !== 0));
+
 /**
- * Brings other players' ghosts in line with the server's list for the loaded box (which never includes the player's
- * own): adds new ones, drops ones that are gone (expired or removed by their owner), and skips slots a real cube fills.
+ * Restarts the lifetime of my ghosts in the structure a block I just placed at `slot` belongs to: everything connected
+ * to it through my own ghosts and real cubes. Other players' ghosts neither restart nor link pieces together.
+ * Returns the server ids of the restarted ghosts so the server can restart them too.
+ */
+export function refreshConnectedGhosts(world: World, slot: Slot, now: number): number[] {
+  const seen = new Set([cellKey(slot.row, slot.column, slot.level)]);
+  const pending: Slot[] = [slot];
+  const serverIds: number[] = [];
+  for (let current = pending.pop(); current; current = pending.pop()) {
+    for (const [rowStep, columnStep, levelStep] of NEIGHBOR_STEPS) {
+      const next = { row: current.row + rowStep, column: current.column + columnStep, level: current.level + levelStep };
+      const key = cellKey(next.row, next.column, next.level);
+      if (seen.has(key)) continue;
+      const ghost = world.ghosts.get(key);
+      if (!ghost?.mine && !world.occupied.has(key)) continue;
+      seen.add(key);
+      pending.push(next);
+      if (!ghost?.mine) continue;
+      ghost.placedAt = now;
+      world.ghostsDirty = true; // a restarted ghost that was fading goes back into the batched mesh
+      if (ghost.serverId !== null) serverIds.push(ghost.serverId);
+    }
+  }
+  return serverIds;
+}
+
+/**
+ * Brings ghosts in line with the server's list for the loaded box: adds new ones (the player's own too, so a reload gets
+ * them back), updates the age of known ones (their owner may have restarted them), drops other players' ones that are
+ * gone (expired, removed, or their builder went offline), and skips slots a real cube fills. The player's own local
+ * ghosts are never dropped here; they expire locally.
  */
 export function mergeForeignGhosts(world: World, ghosts: Ghost[], now: number) {
   const listed = new Set(ghosts.map((ghost) => ghost.id));
@@ -159,14 +196,20 @@ export function mergeForeignGhosts(world: World, ghosts: Ghost[], now: number) {
   }
   for (const ghost of ghosts) {
     const key = cellKey(ghost.row, ghost.column, ghost.level);
-    if (world.ghosts.has(key) || world.occupied.has(key)) continue;
+    const known = world.ghosts.get(key);
+    if (known && known.serverId === ghost.id) {
+      const placedAt = now - ghost.ageMilliseconds;
+      if (Math.abs(placedAt - known.placedAt) > 1000) world.ghostsDirty = true; // restarted by its owner: rebatch
+      known.placedAt = placedAt;
+    }
+    if (known || world.occupied.has(key)) continue;
     world.ghosts.set(key, {
       cube: {
         id: 0, row: ghost.row, column: ghost.column, level: ghost.level, latitude: ghost.latitude, longitude: ghost.longitude,
-        colorIndex: ghost.colorIndex, creatorName: "", placedAt: "",
+        colorIndex: ghost.colorIndex, creatorName: ghost.creatorName, placedAt: "",
       },
       placedAt: now - ghost.ageMilliseconds,
-      mine: false,
+      mine: ghost.mine,
       serverId: ghost.id,
     });
     world.ghostsDirty = true;
@@ -230,6 +273,12 @@ export function createWorldSketch(world: World, container: HTMLElement) {
     let gridGeometry: P5.Geometry;
     let fillShader: P5.Shader;
     let strokeShader: P5.Shader;
+    let ghostOutlines: P5.Geometry | null = null;
+    // Fills of the ghosts that were not fading when the meshes were built; the rest are drawn one by one as they fade.
+    let ghostFills: P5.Geometry | null = null;
+    let batchedGhosts = new Set<GhostBlock>();
+    /** Date.now() at which the first batched ghost starts to fade, so the meshes must be rebuilt without it. */
+    let batchedUntil = Infinity;
 
     /** Builds the sky dome once: horizon color at and below the horizon, fading to the zenith color overhead. */
     function buildSky() {
@@ -313,26 +362,86 @@ export function createWorldSketch(world: World, container: HTMLElement) {
         .filter((ghost) => isGhostVisible(world.ghostVisibility, ghost))
         .map((ghost) => ({ box: boxForCube(world.origin, ghost.cube), ghost }));
       world.aimBoxes = world.boxes.concat(world.ghostBoxes.map(({ box }) => box));
+      rebuildGhostMeshes(Date.now());
     }
 
     /**
-     * Draws each visible ghost as a translucent box with a light wireframe, fading over its last seconds.
-     * ponytail: immediate-mode boxes, one draw per ghost per frame; batch them again if hundreds of ghosts show up at once.
+     * Builds the batched ghost meshes: every visible ghost's 12 edges as thin bars in its color (bars, not p5 strokes,
+     * which are a fixed pixel width, so the outline keeps its thickness relative to the cube at any distance), and the
+     * translucent fills of the ghosts that are not fading yet. Batching keeps thousands of ghosts to two draws a frame.
+     * ponytail: rebuilt whenever ghosts change, which costs ~12 boxes per ghost; build per-area chunks if 2,000-ghost
+     * structures make placing stutter.
+     */
+    function rebuildGhostMeshes(now: number) {
+      if (ghostOutlines) p.freeGeometry(ghostOutlines);
+      if (ghostFills) p.freeGeometry(ghostFills);
+      ghostOutlines = null;
+      ghostFills = null;
+      const fadeStart = (ghost: GhostBlock) => ghost.placedAt + GHOST_LIFETIME_MILLISECONDS - GHOST_FADE_SECONDS * 1000;
+      const steady = world.ghostBoxes.filter(({ ghost }) => fadeStart(ghost) > now);
+      batchedGhosts = new Set(steady.map(({ ghost }) => ghost));
+      batchedUntil = Math.min(Infinity, ...steady.map(({ ghost }) => fadeStart(ghost)));
+      if (steady.length > 0) {
+        ghostFills = p.buildGeometry(() => {
+          p.noStroke();
+          for (const { box, ghost } of steady) {
+            const [red, green, blue] = paletteRgb(ghost.cube.colorIndex);
+            p.push();
+            p.translate(...boxCenter(box));
+            p.fill(red, green, blue, GHOST_FILL_ALPHA);
+            p.box(CUBE_SIDE_METERS);
+            p.pop();
+          }
+        });
+      }
+      if (world.ghostBoxes.length === 0) return;
+      const half = CUBE_SIDE_METERS / 2;
+      const length = CUBE_SIDE_METERS + GHOST_EDGE_METERS; // overlap at the corners so they look closed
+      ghostOutlines = p.buildGeometry(() => {
+        p.noStroke();
+        for (const { box, ghost } of world.ghostBoxes) {
+          p.fill(PALETTE[ghost.cube.colorIndex] ?? "#888888");
+          const center = boxCenter(box);
+          // For each axis, four bars run along it at the (±half, ±half) corners of the other two axes.
+          for (let axis = 0; axis < 3; axis += 1) {
+            for (const first of [-half, half]) {
+              for (const second of [-half, half]) {
+                const offset = [0, 0, 0];
+                const size = [GHOST_EDGE_METERS, GHOST_EDGE_METERS, GHOST_EDGE_METERS];
+                offset[(axis + 1) % 3] = first;
+                offset[(axis + 2) % 3] = second;
+                size[axis] = length;
+                p.push();
+                p.translate(center[0] + offset[0], center[1] + offset[1], center[2] + offset[2]);
+                p.box(size[0], size[1], size[2]);
+                p.pop();
+              }
+            }
+          }
+        }
+      });
+    }
+
+    /** Returns a box's center in render space. */
+    function boxCenter(box: Box): [number, number, number] {
+      return toRenderSpace({ east: (box.min.east + box.max.east) / 2, north: (box.min.north + box.max.north) / 2, up: (box.min.up + box.max.up) / 2 });
+    }
+
+    /**
+     * Draws the ghost outlines (solid), the batched fills, and then, one by one, the fills of ghosts in their last
+     * GHOST_FADE_SECONDS at their fading opacity. Asks for a rebuild once another batched ghost starts to fade.
      */
     function drawGhosts(now: number) {
-      p.strokeWeight(1);
+      if (now >= batchedUntil) world.ghostsDirty = true;
+      if (ghostOutlines) p.model(ghostOutlines);
+      if (ghostFills) p.model(ghostFills);
+      p.noStroke();
       for (const { box, ghost } of world.ghostBoxes) {
-        const opacity = ghostOpacity(ghost, now);
+        if (batchedGhosts.has(ghost)) continue;
         const [red, green, blue] = paletteRgb(ghost.cube.colorIndex);
-        const [x, y, z] = toRenderSpace({
-          east: (box.min.east + box.max.east) / 2,
-          north: (box.min.north + box.max.north) / 2,
-          up: (box.min.up + box.max.up) / 2,
-        });
         p.push();
-        p.translate(x, y, z);
-        p.fill(red, green, blue, GHOST_FILL_ALPHA * opacity);
-        p.stroke(GHOST_EDGE_COLOR[0], GHOST_EDGE_COLOR[1], GHOST_EDGE_COLOR[2], 255 * opacity);
+        p.translate(...boxCenter(box));
+        p.fill(red, green, blue, GHOST_FILL_ALPHA * ghostOpacity(ghost, now));
         p.box(CUBE_SIDE_METERS);
         p.pop();
       }
@@ -364,9 +473,10 @@ export function createWorldSketch(world: World, container: HTMLElement) {
       const ghost = aim?.cube?.id === 0 && !world.ghostMode ? aim.cube : null;
       const slot = ghost ? { row: ghost.row, column: ghost.column, level: ghost.level } : aim?.slot;
       world.target = aim && slot ? { slot, cube: aim.cube, valid: isSlotValid(world, slot) } : null;
-      const hovered = aim?.cube && aim.cube.id !== 0 ? aim.cube : null; // ghosts (id 0) have no owner to show
-      if ((hovered?.id ?? null) !== world.hoverCubeId) {
-        world.hoverCubeId = hovered?.id ?? null;
+      const hovered = aim?.cube ?? null;
+      const hoverKey = !hovered ? null : hovered.id !== 0 ? `c${hovered.id}` : `g${cellKey(hovered.row, hovered.column, hovered.level)}`;
+      if (hoverKey !== world.hoverKey) {
+        world.hoverKey = hoverKey;
         world.onHover(hovered);
       }
     }
@@ -463,7 +573,6 @@ export function createWorldSketch(world: World, container: HTMLElement) {
           p.box(CUBE_SIDE_METERS * 1.03);
           p.pop();
         }
-        if (world.colorIndex === ERASER_INDEX) return; // the eraser only outlines the cube it would delete
         p.push();
         p.translate(x, y, z);
         if (ready) {

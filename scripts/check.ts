@@ -12,10 +12,10 @@ process.env.DATABASE_URL = "";
 /** Runs every check in order; each assert throws on failure so the process exits non-zero. */
 async function main() {
   const { cellCenter, cellFor, cellKey, columnForLongitude, neighborKeys, ROWS_PER_BAND } = await import("../lib/grid");
-  const { anonymousName, ensureGuest } = await import("../lib/session");
+  const { guestName, ensureGuest, networkOf } = await import("../lib/session");
   const { maskProfanity } = await import("../lib/server/chat");
   const { listCubes, listTops, placeCube, removeCube, teleportTarget } = await import("../lib/server/cubes");
-  const { creditsPerSecondFor, readCreditBank, refundCredits, spendCredits } = await import("../lib/server/credits");
+  const { awardCredits, creditsPerSecondFor, readCreditBank, refundCredits, spendCredits } = await import("../lib/server/credits");
   const { activityMultiplier, baseCost, placementCost } = await import("../lib/server/pricing");
   const { BASE_PLACE_COST, MAX_CREDITS } = await import("../lib/constants");
   const { ApiFailure } = await import("../lib/server/http");
@@ -34,9 +34,24 @@ async function main() {
   const longitudeInCell = cellCenter(bandStart, cell.column).longitude;
   for (const row of [bandStart, bandStart + 1, bandStart + ROWS_PER_BAND - 1]) assert.equal(columnForLongitude(row, longitudeInCell), cell.column);
 
-  // anonymous names: new players get "AdjectiveAnimal42", never the old "guest-" form
-  assert.match(anonymousName(), /^[A-Z][a-z]+[A-Z][a-z]+\d{1,2}$/);
-  assert.ok(!(await ensureGuest(randomUUID())).displayName.startsWith("guest-"));
+  // names: new players are "Guest" + 6 digits and can pick their own; bad names are refused
+  assert.match(guestName(), /^Guest\d{6}$/);
+  const { setDisplayName } = await import("../lib/server/auth");
+  const namer = await ensureGuest(randomUUID());
+  assert.match(namer.displayName, /^Guest\d{6}$/);
+  assert.equal((await setDisplayName(namer, { displayName: "  Ada   Builder " })).displayName, "Ada Builder");
+  assert.equal((await ensureGuest(namer.guestToken!)).displayName, "Ada Builder", "the chosen name sticks");
+  for (const displayName of ["ab", "x".repeat(21), "<script>", "shithead", 42]) {
+    await assert.rejects(setDisplayName(namer, { displayName }), (error: unknown) => error instanceof ApiFailure && error.code === "invalid");
+  }
+
+  // networks: one per IPv4 address or IPv6 /64, hashed; forwarded lists use the first (client) address
+  assert.equal(networkOf("203.0.113.7, 10.0.0.1"), networkOf("203.0.113.7"));
+  assert.notEqual(networkOf("203.0.113.7"), networkOf("203.0.113.8"));
+  assert.equal(networkOf("2001:db8:aa:bb:1:2:3:4"), networkOf("2001:DB8:aa:bb:9:9:9:9"), "same IPv6 /64");
+  assert.notEqual(networkOf("2001:db8:aa:bb::1"), networkOf("2001:db8:aa:cc::1"));
+  assert.equal(networkOf(null), null);
+  assert.ok(!networkOf("203.0.113.7")!.includes("203"), "never the raw address");
 
   // profanity
   assert.equal(maskProfanity("what the Fuck"), "what the ****");
@@ -57,7 +72,7 @@ async function main() {
   assert.ok(timesSquare > 10 * banff, `Times Square ${timesSquare} vs Banff ${banff}`);
   assert.ok(banff < BASE_PLACE_COST && timesSquare < MAX_CREDITS);
   assert.equal(activityMultiplier(0, 0), 1);
-  assert.ok(activityMultiplier(500, 0) === 2 && activityMultiplier(0, 60) === 2);
+  assert.ok(activityMultiplier(1000, 0) === 2 && activityMultiplier(0, 120) === 2);
 
   // placement spends credits at the default earn rate; the bank itself is exercised directly below.
   const alice = await newActor();
@@ -104,12 +119,19 @@ async function main() {
   const concurrent = await Promise.all(Array.from({ length: 5 }, () => spendCredits(lastSpend.key, 800, rate)));
   assert.equal(concurrent.filter(Boolean).length, 1);
 
-  // credit bank: a refund never exceeds MAX_CREDITS (missing row or full bank)
+  // credit bank: a refund restores the balance exactly; awards can overflow the cap, and an overflowed balance does not decay
   const refunded = await newActor();
-  await refundCredits(refunded.key, 500);
   await spendCredits(refunded.key, 100, rate);
-  await refundCredits(refunded.key, 5000);
+  await refundCredits(refunded.key, 100);
   assert.equal(Math.round((await readCreditBank(refunded.key, rate)).credits), MAX_CREDITS);
+  await awardCredits(refunded.key, 3000, rate);
+  await query("update credit_banks set updated_at = updated_at - interval '1 hour' where actor_key = $1", [refunded.key]);
+  assert.equal(Math.round((await readCreditBank(refunded.key, rate)).credits), MAX_CREDITS + 3000);
+  assert.ok(await spendCredits(refunded.key, 100, rate));
+  assert.equal(Math.round((await readCreditBank(refunded.key, rate)).credits), MAX_CREDITS + 2900);
+  const awardedNewcomer = await newActor();
+  await awardCredits(awardedNewcomer.key, 10, rate);
+  assert.equal(Math.round((await readCreditBank(awardedNewcomer.key, rate)).credits), MAX_CREDITS + 10, "no bank row yet = full, plus the award");
 
   // a drained bank cannot place, and the failure leaves no cube behind
   assert.equal(await codeOf(placeCube(spender, { latitude: 50, longitude: 50, level: 0, colorIndex: 1 })), "no_credits");
@@ -128,8 +150,50 @@ async function main() {
   assert.ok(feed.removedIds.includes(placed.cube.id));
   assert.equal(feed.cubes.length, 1);
 
+  // undo: deleting your latest cube within 5 s is free and refunds the price paid then; otherwise removal is charged
+  const undoer = await newActor();
+  const undoPlaced = await placeCube(undoer, { latitude: 63, longitude: 63, level: 0, colorIndex: 1 });
+  await query("update cubes set paid_credits = 123 where id = $1", [undoPlaced.cube.id]); // stands in for "the price has changed since"
+  const undone = await removeCube(undoer, { cubeId: undoPlaced.cube.id });
+  assert.equal(undone.refunded, 123, "refunds the stored price, not today's");
+  assert.ok(Math.abs(undone.credits - (undoPlaced.credits + 123)) < 1, "free, plus the refund");
+  const older = await placeCube(undoer, { latitude: 63, longitude: 63.001, level: 0, colorIndex: 1 });
+  await placeCube(undoer, { latitude: 63, longitude: 63.002, level: 0, colorIndex: 1 });
+  assert.equal((await removeCube(undoer, { cubeId: older.cube.id })).refunded, 0, "only the most recent cube");
+  const tooLate = await placeCube(undoer, { latitude: 63, longitude: 63.003, level: 0, colorIndex: 1 });
+  await query("update cubes set placed_at = placed_at - interval '6 seconds' where id = $1", [tooLate.cube.id]);
+  assert.equal((await removeCube(undoer, { cubeId: tooLate.cube.id })).refunded, 0, "only within 5 s");
+  const justPlaced = await placeCube(undoer, { latitude: 63, longitude: 63.004, level: 0, colorIndex: 1 });
+  assert.equal((await removeCube(await newActor(), { cubeId: justPlaced.cube.id })).refunded, 0, "only your own");
+
+  // kudos (likes): pay an online builder 6x the spot's current price, once per liker; never your own cube; nothing when offline
+  const { likeCube } = await import("../lib/server/likes");
+  const liked = await placeCube(builder, { latitude: 61, longitude: 61, level: 0, colorIndex: 2 });
+  const builderBefore = (await readCreditBank(builder.key, rate)).credits;
+  const fan = await newActor();
+  const like = await likeCube(fan, { cubeId: liked.cube.id });
+  assert.deepEqual(like, { creditsAwarded: 6 * (await placementCost(liked.cube.latitude, liked.cube.longitude)), builderOnline: true, usedToday: 1 });
+  assert.ok((await readCreditBank(builder.key, rate)).credits >= builderBefore + like.creditsAwarded - 1, "the builder got paid");
+  assert.equal(await codeOf(likeCube(fan, { cubeId: liked.cube.id })), "conflict", "one like per player");
+  assert.equal(await codeOf(likeCube(builder, { cubeId: liked.cube.id })), "invalid", "not your own cube");
+  assert.equal(await codeOf(likeCube(fan, { cubeId: placed.cube.id })), "not_found", "removed cubes cannot be liked");
+  await query("update guests set last_seen_at = now() - interval '1 hour' where token = $1", [builder.guestToken]);
+  assert.deepEqual(await likeCube(await newActor(), { cubeId: liked.cube.id }), { creditsAwarded: 0, builderOnline: false, usedToday: 1 });
+  // daily cap: 5 likes per player per day, then 429 until midnight New York time
+  const { LIKES_PER_DAY } = await import("../lib/constants");
+  const heavyLiker = await newActor();
+  const likeable = await Promise.all(
+    Array.from({ length: LIKES_PER_DAY + 1 }, (_, index) => placeCube(builder, { latitude: 62, longitude: 62 + index * 0.001, level: 0, colorIndex: 3 })),
+  );
+  const counts = [];
+  for (const { cube } of likeable.slice(0, LIKES_PER_DAY)) counts.push((await likeCube(heavyLiker, { cubeId: cube.id })).usedToday);
+  assert.deepEqual(counts, [1, 2, 3, 4, 5], "counts up toward the daily limit");
+  assert.equal(await codeOf(likeCube(heavyLiker, { cubeId: likeable[LIKES_PER_DAY].cube.id })), "rate_limited");
+  await query("update cube_likes set created_at = created_at - interval '1 day' where actor_key = $1", [heavyLiker.key]);
+  assert.equal((await likeCube(heavyLiker, { cubeId: likeable[LIKES_PER_DAY].cube.id })).builderOnline, false, "yesterday's likes do not count");
+
   const live = await query<{ count: number }>("select count(*)::int as count from cubes where removed_at is null");
-  assert.equal(live[0].count, 7);
+  assert.equal(live[0].count, 15);
 
   // activity: a burst of placements in one ~1 km tile raises its price
   const before = await placementCost(45.005, 7.005);
@@ -145,16 +209,47 @@ async function main() {
   const liveAtRandom = await query("select 1 from cubes where removed_at is null and latitude = $1 and longitude = $2", [random.latitude, random.longitude]);
   assert.ok(liveAtRandom.length > 0, "random lands on a live cube");
   assert.equal(await codeOf(teleportTarget(new URLSearchParams({ kind: "nowhere" }))), "invalid");
+  // place search: biggest matching city first, accents folded, a comma narrows by region or country
+  const { searchPlaces } = await import("../lib/server/places");
+  const firstPlace = (q: string) => searchPlaces(new URLSearchParams({ q })).places[0];
+  assert.equal(firstPlace("new york")?.name, "New York City");
+  assert.equal(firstPlace("sao pa")?.name, "São Paulo");
+  assert.equal(firstPlace("banff")?.detail, "Alberta, Canada");
+  assert.equal(firstPlace("paris, tex")?.detail, "Texas, United States");
+  assert.equal(searchPlaces(new URLSearchParams({ q: "p" })).places.length, 0);
+
+  // daily landmark: switches at midnight New York time (EST in winter, EDT in summer) and walks the rotation
+  const { LANDMARKS, landmarkOfTheDay } = await import("../lib/server/landmarks");
+  const firstDay = landmarkOfTheDay(Date.parse("2026-12-08T20:00:00Z"));
+  assert.deepEqual([firstDay.rules.name, firstDay.startsAt, firstDay.endsAt], ["Times Square", "2026-12-08T05:00:00.000Z", "2026-12-09T05:00:00.000Z"]);
+  assert.equal(landmarkOfTheDay(Date.parse("2026-12-09T04:59:59Z")).rules.name, "Times Square", "still Dec 8 in New York");
+  assert.equal(landmarkOfTheDay(Date.parse("2026-12-09T05:00:00Z")).rules.name, LANDMARKS[1].name);
+  assert.equal(landmarkOfTheDay(Date.parse("2026-12-08T20:00:00Z") + LANDMARKS.length * 86_400_000).rules.name, "Times Square", "wraps around");
+  assert.equal(landmarkOfTheDay(Date.parse("2027-07-04T12:00:00Z")).startsAt, "2027-07-04T04:00:00.000Z", "EDT in summer");
+  assert.equal(landmarkOfTheDay(Date.parse("2026-12-01T12:00:00Z")).rules.name, LANDMARKS.at(-7)!.name, "days before the start count backwards");
+
+  // landmark event: half price inside its radius while it runs, normal price outside it
+  const farFromEverything = { latitude: 64.5, longitude: -40 }; // Greenland ice: no cubes, so no activity
+  const priceAt = (northOffset: number) => placementCost(farFromEverything.latitude + northOffset, farFromEverything.longitude);
+  const [insideBefore, outsideBefore] = [await priceAt(0), await priceAt(0.01)]; // 0.01° north is ~1.1 km away
+  await query(
+    "insert into events (type, title, starts_at, ends_at, rules) values ('landmark_of_the_week', 'Half price', now() - interval '1 minute', now() + interval '1 hour', $1::jsonb)",
+    [JSON.stringify({ name: "Test", ...farFromEverything, heading: 0, radiusMeters: 250 })],
+  );
+  assert.equal(await priceAt(0), Math.round(insideBefore / 2), "half price inside the radius");
+  assert.equal(await priceAt(0.01), outsideBefore, "full price outside it");
+
   // ghosts: shared with others (never echoed to the owner), removable only by the owner, gone after their lifetime, capped per player
-  const { placeGhost, removeGhost } = await import("../lib/server/ghosts");
+  const { placeGhost, refreshGhosts, removeGhost } = await import("../lib/server/ghosts");
   const { GHOST_LIFETIME_SECONDS, MAX_LIVE_GHOSTS_PER_PLAYER } = await import("../lib/constants");
   const ghostBox = { south: "69.99", west: "69.99", north: "70.01", east: "70.01", ghosts: "1" };
   const ghostsSeenBy = async (viewerKey: string | null) => (await listCubes(new URLSearchParams(ghostBox), viewerKey)).ghosts ?? [];
   const ghostOwner = await newActor();
   const ghostViewer = await newActor();
   const shared = await placeGhost(ghostOwner, { latitude: 70, longitude: 70, level: 3, colorIndex: 4 });
-  assert.deepEqual((await ghostsSeenBy(ghostViewer.key)).map((ghost) => ghost.id), [shared.id]);
-  assert.equal((await ghostsSeenBy(ghostOwner.key)).length, 0, "owner does not get their own ghosts back");
+  assert.deepEqual((await ghostsSeenBy(ghostViewer.key)).map((ghost) => [ghost.id, ghost.creatorName]), [[shared.id, ghostOwner.displayName]]);
+  assert.deepEqual((await ghostsSeenBy(ghostOwner.key)).map((ghost) => ghost.mine), [true], "the owner gets their own back, marked mine");
+  assert.deepEqual((await ghostsSeenBy(ghostViewer.key)).map((ghost) => ghost.mine), [false]);
   assert.equal((await ghostsSeenBy(null)).length, 1, "a visitor without a cookie sees shared ghosts");
   assert.equal((await listCubes(new URLSearchParams({ ...ghostBox, ghosts: "0" }))).ghosts, undefined);
   await removeGhost(ghostViewer, { ghostId: shared.id });
@@ -164,12 +259,35 @@ async function main() {
   const stale = await placeGhost(ghostOwner, { latitude: 70, longitude: 70, level: 4, colorIndex: 4 });
   await query(`update ghosts set created_at = now() - make_interval(secs => ${GHOST_LIFETIME_SECONDS + 1}) where id = $1`, [stale.id]);
   assert.equal((await ghostsSeenBy(ghostViewer.key)).length, 0, "expired ghosts are not listed");
+  // builder goes offline: their ghosts vanish at once, and are deleted (not brought back) when they return
+  const leaver = await newActor();
+  await placeGhost(leaver, { latitude: 70, longitude: 70, level: 6, colorIndex: 4 });
+  assert.equal((await ghostsSeenBy(ghostViewer.key)).length, 1);
+  await query("update guests set last_seen_at = now() - interval '10 minutes' where token = $1", [leaver.guestToken]);
+  assert.equal((await ghostsSeenBy(ghostViewer.key)).length, 0, "an offline builder's ghosts are hidden");
+  await ensureGuest(leaver.guestToken!);
+  assert.equal((await ghostsSeenBy(ghostViewer.key)).length, 0, "and stay gone when they come back");
+  // refresh: restarts only the caller's own live ghosts
+  const ageOf = async (ghostId: number) =>
+    Number((await query<{ age: number }>("select extract(epoch from now() - created_at) as age from ghosts where id = $1", [ghostId]))[0].age);
+  const aging = await placeGhost(ghostOwner, { latitude: 70, longitude: 70, level: 5, colorIndex: 4 });
+  await query("update ghosts set created_at = now() - interval '10 seconds' where id = any($1::bigint[])", [[aging.id, stale.id]]);
+  await refreshGhosts(ghostViewer, { ghostIds: [aging.id] });
+  assert.ok((await ageOf(aging.id)) >= 9, "someone else cannot keep my ghost alive");
+  await refreshGhosts(ghostOwner, { ghostIds: [aging.id, stale.id] });
+  assert.ok((await ageOf(aging.id)) < 1, "the owner can");
+  assert.equal(await codeOf(refreshGhosts(ghostOwner, { ghostIds: ["1"] })), "invalid");
   const spammer = await newActor();
-  for (let ghost = 0; ghost < MAX_LIVE_GHOSTS_PER_PLAYER; ghost += 1) await placeGhost(spammer, { latitude: 71, longitude: 71, level: 0, colorIndex: 1 });
+  await query(
+    `insert into ghosts (actor_key, "row", column_index, level, latitude, longitude, color_index)
+     select $1, 0, 0, 0, 71, 71, 1 from generate_series(1, $2::int - 1)`,
+    [spammer.key, MAX_LIVE_GHOSTS_PER_PLAYER],
+  );
+  await placeGhost(spammer, { latitude: 71, longitude: 71, level: 0, colorIndex: 1 }); // the last one that fits
   assert.equal(await codeOf(placeGhost(spammer, { latitude: 71, longitude: 71, level: 0, colorIndex: 1 })), "rate_limited");
 
   // client ghost logic: fade, visibility filter, merging other players' ghosts
-  const { createWorld, ghostOpacity, isGhostVisible, mergeForeignGhosts } = await import("../lib/client/worldSketch");
+  const { createWorld, ghostOpacity, isGhostVisible, mergeForeignGhosts, refreshConnectedGhosts } = await import("../lib/client/worldSketch");
   const lifetimeMilliseconds = GHOST_LIFETIME_SECONDS * 1000;
   const fresh = { cube: { id: 0, row: 1, column: 1, level: 0, latitude: 0, longitude: 0, colorIndex: 0, creatorName: "", placedAt: "" }, placedAt: 0, mine: true, serverId: null };
   assert.equal(ghostOpacity(fresh, 1000), 1);
@@ -182,14 +300,49 @@ async function main() {
   );
   const world = createWorld({ latitude: 70, longitude: 70 }, 0);
   world.ghosts.set(cellKey(1, 1, 0), fresh);
-  const foreign = { id: 9, row: 2, column: 2, level: 0, latitude: 70, longitude: 70, colorIndex: 3, ageMilliseconds: 4000 };
+  const foreign = { id: 9, row: 2, column: 2, level: 0, latitude: 70, longitude: 70, colorIndex: 3, ageMilliseconds: 4000, creatorName: "Ada", mine: false };
   mergeForeignGhosts(world, [foreign], 10_000);
   assert.equal(world.ghosts.get(cellKey(2, 2, 0))?.placedAt, 6000, "age is converted to the local clock");
+  assert.equal(world.ghosts.get(cellKey(2, 2, 0))?.cube.creatorName, "Ada", "the builder's name comes along");
   mergeForeignGhosts(world, [], 11_000);
   assert.ok(!world.ghosts.has(cellKey(2, 2, 0)) && world.ghosts.has(cellKey(1, 1, 0)), "gone from the server = gone; mine untouched");
   world.occupied.add(cellKey(2, 2, 0));
   mergeForeignGhosts(world, [foreign], 12_000);
   assert.ok(!world.ghosts.has(cellKey(2, 2, 0)), "a real cube in the slot wins");
+  world.occupied.delete(cellKey(2, 2, 0));
+  mergeForeignGhosts(world, [foreign], 12_000);
+  mergeForeignGhosts(world, [{ ...foreign, ageMilliseconds: 500 }], 13_000);
+  assert.equal(world.ghosts.get(cellKey(2, 2, 0))?.placedAt, 12_500, "a restarted foreign ghost gets its new age");
+  mergeForeignGhosts(world, [{ ...foreign, id: 10, row: 3, mine: true }], 14_000);
+  assert.equal(world.ghosts.get(cellKey(3, 2, 0))?.mine, true, "my own ghosts come back after a reload");
+
+  // structure refresh: my ghosts joined to the new block through my ghosts or real cubes restart; theirs and detached ones do not
+  const structure = createWorld({ latitude: 70, longitude: 70 }, 0);
+  const ghostAt = (row: number, mine: boolean, serverId: number) => {
+    const ghost = { ...fresh, cube: { ...fresh.cube, row }, mine, serverId };
+    structure.ghosts.set(cellKey(row, 0, 0), ghost);
+    return ghost;
+  };
+  const touching = ghostAt(1, true, 101); // next to the new block at row 0
+  const pastRealCube = ghostAt(3, true, 103); // joined through the real cube at row 2
+  structure.occupied.add(cellKey(2, 0, 0));
+  const pastTheirs = ghostAt(5, true, 105); // only joined through another player's ghost at row 4
+  const otherPlayers = ghostAt(4, false, 104);
+  const joined = refreshConnectedGhosts(structure, { row: 0, column: 0, level: 0 }, 50_000);
+  assert.deepEqual(joined.sort(), [101, 103]);
+  assert.deepEqual([touching, pastRealCube, pastTheirs, otherPlayers].map((ghost) => ghost.placedAt), [50_000, 50_000, 0, 0]);
+  // corners count: a ghost touching only at a corner restarts, and so does one chained on through another corner
+  const diagonal = createWorld({ latitude: 70, longitude: 70 }, 0);
+  const ghostIn = (row: number, column: number, level: number, serverId: number) => {
+    const ghost = { ...fresh, cube: { ...fresh.cube, row, column, level }, mine: true, serverId };
+    diagonal.ghosts.set(cellKey(row, column, level), ghost);
+    return ghost;
+  };
+  const corner = ghostIn(-1, 1, 1, 201);
+  const chained = ghostIn(-2, 2, 2, 202);
+  const gap = ghostIn(-2, 4, 2, 203); // two columns past the chain: not touching
+  assert.deepEqual(refreshConnectedGhosts(diagonal, { row: 0, column: 0, level: 0 }, 60_000).sort(), [201, 202]);
+  assert.deepEqual([corner, chained, gap].map((ghost) => ghost.placedAt), [60_000, 60_000, 0]);
 
   console.log("all checks passed");
 }

@@ -1,5 +1,5 @@
 /** Cubes: placing and deleting (grid snap, credit bank, and race safety), reading a map box, and stack tops for the map. */
-import { MAX_BUILD_HEIGHT_CUBES, PALETTE } from "../constants";
+import { MAX_BUILD_HEIGHT_CUBES, PALETTE, UNDO_SECONDS } from "../constants";
 import { query } from "../db";
 import { cellCenter, cellFor, cellKey } from "../grid";
 import type { Actor } from "../session";
@@ -82,9 +82,9 @@ export async function placeCube(actor: Actor, body: unknown): Promise<PlaceRespo
   let inserted: { id: number | string; placed_at: Date }[];
   try {
     inserted = await query(
-      `insert into cubes (cell_key, "row", column_index, level, latitude, longitude, color_index, user_id, guest_token)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9) on conflict (cell_key) where removed_at is null do nothing returning id, placed_at`,
-      [key, row, column, request.level, center.latitude, center.longitude, request.colorIndex, actor.userId, actor.guestToken],
+      `insert into cubes (cell_key, "row", column_index, level, latitude, longitude, color_index, user_id, guest_token, paid_credits)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) on conflict (cell_key) where removed_at is null do nothing returning id, placed_at`,
+      [key, row, column, request.level, center.latitude, center.longitude, request.colorIndex, actor.userId, actor.guestToken, cost],
     );
   } catch (error) {
     await refundCredits(actor.key, cost);
@@ -104,13 +104,29 @@ export async function placeCube(actor: Actor, body: unknown): Promise<PlaceRespo
 /**
  * Deletes any live cube (anyone's) for the price of placing at its spot: spends the credits, then soft-deletes it, recording
  * who did it. Refunds and throws 404 "not_found" if the cube is already gone. Throws 400 "invalid" on a bad cubeId.
+ * Undo: deleting your own most recently placed cube within UNDO_SECONDS is free and refunds what you paid for it then
+ * (not today's price, so a price rise cannot be farmed).
  */
 export async function removeCube(actor: Actor, body: unknown): Promise<RemoveResponse> {
   const cubeId = isRecord(body) ? body.cubeId : undefined;
   if (!Number.isInteger(cubeId) || (cubeId as number) <= 0) throw new ApiFailure(400, "invalid", "cubeId must be a positive integer");
   if (actor.isBanned) throw new ApiFailure(403, "banned", "you are banned");
-  const found = await query<{ latitude: number; longitude: number }>("select latitude, longitude from cubes where id = $1 and removed_at is null", [cubeId]);
+  const found = await query<{ latitude: number; longitude: number; undo_refund: number | null }>(
+    `select latitude, longitude,
+       case when guest_token::text = $2 and placed_at > now() - make_interval(secs => ${UNDO_SECONDS})
+         and not exists (select 1 from cubes later where later.guest_token = cubes.guest_token and later.id > cubes.id)
+       then paid_credits end as undo_refund
+     from cubes where id = $1 and removed_at is null`,
+    [cubeId, actor.guestToken],
+  );
   if (!found.length) throw new ApiFailure(404, "not_found", "that cube is already gone");
+  const undoRefund = found[0].undo_refund === null ? null : Number(found[0].undo_refund);
+  if (undoRefund !== null) {
+    const undone = await query("update cubes set removed_at = now(), removed_by = $2 where id = $1 and removed_at is null returning id", [cubeId, actor.key]);
+    if (!undone.length) throw new ApiFailure(404, "not_found", "that cube is already gone");
+    await refundCredits(actor.key, undoRefund);
+    return { cubeId: cubeId as number, refunded: undoRefund, ...(await readCreditBank(actor.key, await currentCreditsPerSecond())) };
+  }
   const cost = await requireCredits(actor.key, found[0].latitude, found[0].longitude);
   let removed: unknown[];
   try {
@@ -123,7 +139,7 @@ export async function removeCube(actor: Actor, body: unknown): Promise<RemoveRes
     await refundCredits(actor.key, cost); // someone else removed it between the read and the update
     throw new ApiFailure(404, "not_found", "that cube is already gone");
   }
-  return { cubeId: cubeId as number, ...(await readCreditBank(actor.key, await currentCreditsPerSecond())) };
+  return { cubeId: cubeId as number, refunded: 0, ...(await readCreditBank(actor.key, await currentCreditsPerSecond())) };
 }
 
 /**

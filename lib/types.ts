@@ -40,7 +40,12 @@ export type CostResponse = { cost: number };
 export type TeleportResponse = { latitude: number; longitude: number };
 
 /** Another player's ghost block: a free blueprint block that lives GHOST_LIFETIME_SECONDS. ageMilliseconds avoids clock skew. */
-export type Ghost = { id: number; row: number; column: number; level: number; latitude: number; longitude: number; colorIndex: number; ageMilliseconds: number };
+export type Ghost = {
+  id: number; row: number; column: number; level: number; latitude: number; longitude: number; colorIndex: number; ageMilliseconds: number;
+  creatorName: string;
+  /** True for the viewer's own ghosts, so a reload gets them back. */
+  mine: boolean;
+};
 
 /**
  * GET /api/cubes?south=&west=&north=&east=[&since=<id>][&ghosts=1]
@@ -54,9 +59,11 @@ export type CubesResponse = { cubes: Cube[]; latestId: number; removedIds: numbe
  * POST /api/ghosts with a PlaceRequest body: shares a free ghost block for GHOST_LIFETIME_SECONDS. Responds with its id;
  * 429 "rate_limited" past MAX_LIVE_GHOSTS_PER_PLAYER live ghosts.
  * POST /api/ghosts/remove { ghostId } removes one of the caller's own ghosts early; responds { ok: true } (also when already gone).
+ * POST /api/ghosts/refresh { ghostIds } restarts the lifetime of the caller's own live ghosts among them; responds { ok: true }.
  */
 export type GhostResponse = { id: number };
 export type RemoveGhostRequest = { ghostId: number };
+export type RefreshGhostsRequest = { ghostIds: number[] };
 
 /**
  * GET /api/tops?south=&west=&north=&east= (box at most 0.05° per side) — for each grid cell, its highest live cube,
@@ -75,17 +82,34 @@ export type PlaceResponse = CreditBank & { cube: Cube };
 
 /** POST /api/cubes/remove body: delete any live cube (anyone's) for the same cost as placing there. Responds with RemoveResponse; 404 "not_found" if already gone. */
 export type RemoveRequest = { cubeId: number };
-export type RemoveResponse = CreditBank & { cubeId: number };
+/** refunded: credits given back when the removal was an undo (your latest cube, within UNDO_SECONDS), else 0. */
+export type RemoveResponse = CreditBank & { cubeId: number; refunded: number };
+
+/**
+ * POST /api/cubes/like { cubeId }: gives someone else's cube kudos (a "like"), once per player. If its builder is online
+ * they get LIKE_REWARD_MULTIPLIER × the spot's current price (past the credit cap if need be). usedToday: the giver's kudos
+ * so far today, this one included. 409 "conflict" if already liked, 400 for your own cube,
+ * 429 "rate_limited" past LIKES_PER_DAY likes today (New York time). creditsAwarded is 0 when the builder is offline or
+ * (with LIKE_SAME_NETWORK_CHECK on) on the liker's network.
+ */
+export type LikeRequest = { cubeId: number };
+export type LikeResponse = { creditsAwarded: number; builderOnline: boolean; usedToday: number };
 
 /** GET /api/chat[?since=<id>] → last 50 messages, or messages after `since`. POST /api/chat { body } → ChatMessage. */
 export type ChatMessage = { id: number; displayName: string; isGuest: boolean; body: string; createdAt: string };
 export type ChatResponse = { messages: ChatMessage[] };
 
+/** One place search suggestion: its name, a "region, country" line, and where it is. */
+export type Place = { name: string; detail: string; latitude: number; longitude: number };
+/** GET /api/places?q= → up to 6 cities matching partly typed text, biggest first. */
+export type PlacesResponse = { places: Place[] };
+
 /** Events. */
 /** cooldownSeconds: seconds to earn one base-cost cube's credits while the Rush Hour runs. */
 export type RushHourRules = { cooldownSeconds: number };
 export type TerritoryWarsRules = { name: string; south: number; west: number; north: number; east: number };
-export type LandmarkRules = { name: string; latitude: number; longitude: number; heading: number };
+/** radiusMeters: cubes within this distance of the landmark cost LANDMARK_COST_MULTIPLIER times the normal price while it runs. */
+export type LandmarkRules = { name: string; latitude: number; longitude: number; heading: number; radiusMeters: number };
 
 export type GameEvent =
   | { id: string; type: "rush_hour"; title: string; startsAt: string; endsAt: string; rules: RushHourRules }

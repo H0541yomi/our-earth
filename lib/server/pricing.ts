@@ -2,9 +2,12 @@
  * Block pricing: what one cube costs at a spot. Base cost is BASE_PLACE_COST scaled by the country's population and by
  * nearby big cities (Midtown Manhattan ~1,290, Banff ~80), then multiplied by how busy the spot's ~1 km tile has been:
  * simple moving averages of blocks per day (last 7 days) and blocks per hour (last 6 hours). Capped at MAX_CREDITS so
- * a full bank can always buy one cube.
+ * a full bank can always buy one cube. Near today's landmark (or another running landmark event) the capped price is
+ * multiplied by LANDMARK_COST_MULTIPLIER.
  */
-import { BASE_PLACE_COST, MAX_CREDITS } from "../constants";
+import { BASE_PLACE_COST, LANDMARK_COST_MULTIPLIER, MAX_CREDITS } from "../constants";
+import type { LandmarkRules } from "../types";
+import { landmarkOfTheDay } from "./landmarks";
 import { query } from "../db";
 import { METERS_PER_DEGREE } from "../grid";
 import cities from "./cities.json";
@@ -24,9 +27,9 @@ const CITY_RADIUS_KILOMETERS_PER_SQRT_MILLION = 8;
 export const ACTIVITY_TILE_DEGREES = 0.01;
 export const DAILY_WINDOW_DAYS = 7;
 export const HOURLY_WINDOW_HOURS = 6;
-/** Each of these rates adds +1x to the cost: 500 blocks/day averaged over a week, or 60 blocks/hour averaged over 6 hours. */
-const BLOCKS_PER_DAY_FOR_DOUBLE = 500;
-const BLOCKS_PER_HOUR_FOR_DOUBLE = 60;
+/** Each of these rates adds +1x to the cost: 1,000 blocks/day averaged over a week, or 120 blocks/hour averaged over 6 hours. */
+const BLOCKS_PER_DAY_FOR_DOUBLE = 1000;
+const BLOCKS_PER_HOUR_FOR_DOUBLE = 120;
 
 /** Returns the ground distance in km between two points. ponytail: flat-Earth approximation, fine at city scale. */
 function distanceKilometers(latitude: number, longitude: number, otherLatitude: number, otherLongitude: number): number {
@@ -58,7 +61,7 @@ export function baseCost(latitude: number, longitude: number): number {
   return BASE_PLACE_COST * countryFactor * (1 + cityBoost);
 }
 
-/** Returns the activity part of the price from the two moving averages: 1 + perDay/500 + perHour/60. */
+/** Returns the activity part of the price from the two moving averages: 1 + perDay/1000 + perHour/120. */
 export function activityMultiplier(blocksPerDay: number, blocksPerHour: number): number {
   return 1 + blocksPerDay / BLOCKS_PER_DAY_FOR_DOUBLE + blocksPerHour / BLOCKS_PER_HOUR_FOR_DOUBLE;
 }
@@ -77,8 +80,18 @@ async function tileActivity(latitude: number, longitude: number): Promise<{ bloc
   return { blocksPerDay: Number(rows[0].week) / DAILY_WINDOW_DAYS, blocksPerHour: Number(rows[0].recent) / HOURLY_WINDOW_HOURS };
 }
 
+/** Returns LANDMARK_COST_MULTIPLIER when a point is inside today's landmark or a running landmark event's radius, else 1. */
+async function landmarkMultiplier(latitude: number, longitude: number): Promise<number> {
+  const rows = await query<{ rules: LandmarkRules }>(
+    "select rules from events where type = 'landmark_of_the_week' and starts_at <= now() and ends_at > now()",
+  );
+  const inside = [{ rules: landmarkOfTheDay().rules }, ...rows].some(({ rules }) => distanceKilometers(latitude, longitude, rules.latitude, rules.longitude) * 1000 <= (rules.radiusMeters ?? 0));
+  return inside ? LANDMARK_COST_MULTIPLIER : 1;
+}
+
 /** Returns the whole-credit price of one cube at a point right now, never above MAX_CREDITS. */
 export async function placementCost(latitude: number, longitude: number): Promise<number> {
-  const { blocksPerDay, blocksPerHour } = await tileActivity(latitude, longitude);
-  return Math.min(MAX_CREDITS, Math.round(baseCost(latitude, longitude) * activityMultiplier(blocksPerDay, blocksPerHour)));
+  const [{ blocksPerDay, blocksPerHour }, landmark] = await Promise.all([tileActivity(latitude, longitude), landmarkMultiplier(latitude, longitude)]);
+  const price = Math.min(MAX_CREDITS, baseCost(latitude, longitude) * activityMultiplier(blocksPerDay, blocksPerHour));
+  return Math.round(price * landmark);
 }

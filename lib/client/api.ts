@@ -55,7 +55,7 @@ export function messageForError(error: unknown): string {
   if (!(error instanceof ApiRequestError)) return "Something went wrong";
   switch (error.code) {
     case "no_credits":
-      return "Not enough credits for this spot";
+      return "Not enough credits!";
     case "not_found":
       return "That cube is already gone";
     case "occupied":
@@ -86,14 +86,10 @@ export function messageForError(error: unknown): string {
 /** A credit bank as the client holds it: the server's numbers plus when they arrived (Date.now()), so the balance can tick up locally. */
 export type HeldBank = CreditBank & { receivedAt: number };
 
-/** Returns the balance a held bank has at time `now` (milliseconds), counting credits earned since it arrived. */
+/**
+ * Returns the balance a held bank has at time `now` (milliseconds), counting credits earned since it arrived. Earning
+ * stops at the cap, but a balance already past it (from likes) stays where it is.
+ */
 export function creditsAt(bank: HeldBank, now: number): number {
-  return Math.min(bank.maxCredits, bank.credits + ((now - bank.receivedAt) / 1000) * bank.creditsPerSecond);
-}
-
-/** Returns the "not enough credits" toast for a price: how many are missing and how long until they are earned. */
-export function shortOfCreditsMessage(bank: HeldBank, cost: number, now: number): string {
-  const missing = cost - creditsAt(bank, now);
-  const seconds = Math.ceil(missing / bank.creditsPerSecond);
-  return `Need ${Math.ceil(missing).toLocaleString()} more credits \u2014 ready in ${seconds >= 60 ? `${Math.ceil(seconds / 60)} min` : `${seconds}s`}`;
+  return Math.max(bank.credits, Math.min(bank.maxCredits, bank.credits + ((now - bank.receivedAt) / 1000) * bank.creditsPerSecond));
 }

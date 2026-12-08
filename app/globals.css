@@ -68,8 +68,10 @@ kbd { font: inherit; font-size: 11px; opacity: 0.7; border: 1px solid currentCol
 .error { color: #ff8a8a; margin: 0; }
 
 /* top-left */
-.account { position: fixed; top: 12px; right: 12px; z-index: 30; display: flex; gap: 10px; align-items: center; padding: 7px 12px; }
-.account-name { font-weight: 600; }
+/* profile: left of the map button on the globe, left of the ghost menu in the world */
+.profile-button { position: fixed; top: 12px; right: 56px; z-index: 30; }
+main[data-mode="world"] .profile-button { right: 100px; }
+.profile-form { display: flex; gap: 8px; }
 .icon-button { display: grid; place-items: center; width: 36px; height: 36px; padding: 0; border-radius: 999px; font-weight: 700; font-size: 16px; }
 .modal-header .icon-button { width: 28px; height: 28px; background: none; border: 0; color: var(--muted); cursor: pointer; transition: color 140ms var(--ease-out); }
 .modal-header .icon-button:hover { color: var(--text); }
@@ -86,10 +88,14 @@ kbd { font: inherit; font-size: 11px; opacity: 0.7; border: 1px solid currentCol
 .navigation-options { display: grid; gap: 8px; }
 .navigation-options .panel-button { display: grid; gap: 2px; text-align: left; padding: 10px 12px; }
 .navigation-options .panel-button:disabled { opacity: 0.6; cursor: progress; }
+.place-search { display: grid; gap: 4px; }
+.place-suggestions { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.place-suggestions li { display: grid; gap: 1px; padding: 7px 10px; border-radius: 7px; cursor: pointer; }
+.place-suggestions li.highlighted { background: rgba(255, 255, 255, 0.09); }
 
 /* top-center */
-.banner { position: fixed; top: 104px; right: 12px; z-index: 30; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; max-width: min(440px, 70vw); }
-main[data-mode="world"] .banner { top: 56px; }
+/* event cards: centered at the top in both modes; the width keeps clear of the top-right buttons */
+.banner { position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 30; display: flex; flex-direction: column; align-items: center; gap: 8px; max-width: min(440px, calc(100vw - 320px)); }
 .chip { display: flex; gap: 8px; align-items: center; padding: 7px 12px; position: relative; }
 .chip-close { background: none; border: 0; padding: 0 0 0 4px; color: var(--muted); font-size: 16px; line-height: 1; cursor: pointer; }
 .chip-close:hover { color: #fff; }
@@ -99,15 +105,19 @@ main[data-mode="world"] .banner { top: 56px; }
 
 /* palette */
 .palette { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 30; display: flex; align-items: center; gap: 12px; padding: 8px 12px; }
-.swatches { display: grid; grid-template-columns: repeat(17, 24px); gap: 4px; }
+.swatches { display: grid; grid-template-columns: repeat(16, 24px); gap: 4px; }
 .swatch { width: 24px; height: 24px; border-radius: 6px; border: 2px solid transparent; outline: 1px solid rgba(255, 255, 255, 0.18); cursor: pointer; transition: transform 140ms var(--ease-out); }
 .swatch:hover { transform: scale(1.12); }
-.swatch.eraser { display: grid; place-items: center; padding: 0; background: rgba(255, 255, 255, 0.08); }
 .swatch.selected { border-color: #fff; transform: scale(1.12); }
 .turns { display: flex; align-items: center; gap: 8px; min-width: 88px; font-variant-numeric: tabular-nums; }
 .coin { flex: none; }
 .turns-count { white-space: nowrap; color: var(--muted); }
 .turns-count strong { color: var(--text); font-size: 16px; }
+/* "not enough credits": the balance turns red and shakes side to side */
+.turns-count strong.short { display: inline-block; animation: shake 400ms var(--ease-out), flash-red 1200ms ease-in; }
+@keyframes shake { 20% { transform: translateX(-4px); } 40% { transform: translateX(4px); } 60% { transform: translateX(-3px); } 80% { transform: translateX(2px); } }
+@keyframes flash-red { 0%, 60% { color: #ff5a5a; } }
+@media (prefers-reduced-motion: reduce) { .turns-count strong.short { animation: flash-red 1200ms ease-in; } }
 @media (max-width: 760px) { .swatches { grid-template-columns: repeat(8, 24px); } }
 
 /* chat */

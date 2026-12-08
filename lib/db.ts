@@ -48,6 +48,24 @@ create table if not exists cooldowns (
   next_allowed_at timestamptz not null
 );
 alter table cubes add column if not exists removed_by text;
+-- paid_credits: what placing the cube cost, refunded by an undo (null on cubes placed before undo existed).
+alter table cubes add column if not exists paid_credits double precision;
+-- name_chosen: the player set their own name. Every name they did not choose (old "SwiftOtter42" style ones) becomes
+-- Guest + 6 digits; this only touches rows that still need it, so it is a no-op after the first run.
+alter table guests add column if not exists name_chosen boolean not null default false;
+-- last_seen_at: last request from this player (refreshed at most every 30 s); "online" for likes means seen in the last 2 minutes.
+alter table guests add column if not exists last_seen_at timestamptz;
+-- network: a salted hash of the network the player was last seen on (see networkOf), never the raw IP.
+alter table guests add column if not exists network text;
+-- one like per player per cube
+create table if not exists cube_likes (
+  cube_id bigint not null references cubes (id),
+  actor_key text not null,
+  created_at timestamptz not null default now(),
+  primary key (cube_id, actor_key)
+);
+update guests set display_name = 'Guest' || (100000 + floor(random() * 900000))::int
+  where not name_chosen and display_name !~ '^Guest[0-9]{6}$';
 create table if not exists credit_banks (
   actor_key text primary key,
   credits double precision not null,
@@ -100,7 +118,7 @@ create table if not exists reports (
 const DAY_MILLISECONDS = 24 * 60 * 60 * 1000;
 
 /**
- * Fills an empty events table with the launch events: Times Square landmark, Times Square territory war,
+ * Fills an empty events table with the launch events: Times Square territory war,
  * and eight weekly Saturday Rush Hours. ponytail: count-then-insert can double-seed if two cold instances race.
  */
 async function seedEvents(database: Database): Promise<void> {
@@ -116,9 +134,6 @@ async function seedEvents(database: Database): Promise<void> {
     );
   const latitude = 40.758;
   const longitude = -73.9855;
-  await insert("landmark_of_the_week", "Landmark of the Week: Times Square", nowText, weekEnd, {
-    name: "Times Square", latitude, longitude, heading: 30,
-  });
   await insert("territory_wars", "Battle for Times Square", nowText, weekEnd, {
     name: "Times Square", south: latitude - 0.002, west: longitude - 0.002, north: latitude + 0.002, east: longitude + 0.002,
   });

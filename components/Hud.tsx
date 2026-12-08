@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { CHAT_MAX_LENGTH, CHAT_POLL_MILLISECONDS, PALETTE, ERASER_INDEX } from "@/lib/constants";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { CHAT_MAX_LENGTH, CHAT_POLL_MILLISECONDS, PALETTE } from "@/lib/constants";
 import { creditsAt, getJson, messageForError, postJson, type HeldBank } from "@/lib/client/api";
 import type { GhostVisibility } from "@/lib/client/worldSketch";
 import type {
@@ -47,12 +47,50 @@ export function Toasts({ toasts }: { toasts: { id: number; message: string }[] }
   );
 }
 
-/** Top-right chip showing the player's anonymous name (there are no accounts). */
-export function AccountChip({ me }: { me: Me | null }) {
+/** Top-right person button (globe and world): opens a dialog to change the player's name, which defaults to Guest + 6 digits. */
+export function ProfileButton({ me, onSave }: { me: Me | null; onSave: (displayName: string) => Promise<boolean> }) {
+  const [open, setOpen] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [saving, setSaving] = useState(false);
+  const close = useCallback(() => setOpen(false), []);
+
+  /** Saves the typed name and closes the dialog once the server accepts it (the caller toasts any error). */
+  async function save(event: React.FormEvent) {
+    event.preventDefault();
+    if (saving) return;
+    setSaving(true);
+    const saved = await onSave(draft);
+    setSaving(false);
+    if (saved) setOpen(false);
+  }
+
   return (
-    <div className="panel account">
-      <span className="account-name">{me ? me.displayName : "..."}</span>
-    </div>
+    <>
+      <button
+        className="panel-button icon-button profile-button"
+        data-hud
+        onClick={() => {
+          setDraft(me?.displayName ?? "");
+          setOpen(true);
+        }}
+        aria-label="Profile: change your name"
+        title={me?.displayName ?? "Profile"}
+      >
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+          <circle cx="12" cy="8.5" r="3.8" />
+          <path d="M4.5 20c1.2-3.6 4-5.5 7.5-5.5s6.3 1.9 7.5 5.5" />
+        </svg>
+      </button>
+      {open && (
+        <Modal title="Your name" onClose={close}>
+          <form className="profile-form" onSubmit={save}>
+            <input value={draft} onChange={(event) => setDraft(event.target.value)} maxLength={20} aria-label="Your name" autoFocus />
+            <button className="panel-button" disabled={saving}>Save</button>
+          </form>
+          <span className="muted">Shown on every cube you build, including the ones you already placed.</span>
+        </Modal>
+      )}
+    </>
   );
 }
 
@@ -151,15 +189,20 @@ function CoinIcon() {
   );
 }
 
-/** Bottom-center 16-color palette with the credit balance ("4,230 / 6,000") and a coin icon on the left; the balance ticks up live. */
+/**
+ * Bottom-center 16-color palette with the credit balance ("4,230 / 6,000") and a coin icon on the left; the balance ticks up live.
+ * Each time `shortOfCredits` changes, the balance number flashes red and shakes.
+ */
 export function Palette({
   colorIndex,
   onColor,
   bank,
+  shortOfCredits,
 }: {
   colorIndex: number;
   onColor: (index: number) => void;
   bank: HeldBank | null;
+  shortOfCredits: number;
 }) {
   const now = useNow(200);
   const credits = bank ? Math.floor(creditsAt(bank, now)) : 0;
@@ -171,7 +214,8 @@ export function Palette({
       >
         <CoinIcon />
         <span className="turns-count">
-          <strong>{bank ? credits.toLocaleString() : "-"}</strong> / {bank ? bank.maxCredits.toLocaleString() : "-"}
+          {/* A new key remounts the number, which restarts the shake animation. */}
+          <strong key={shortOfCredits} className={shortOfCredits > 0 ? "short" : undefined}>{bank ? credits.toLocaleString() : "-"}</strong> / {bank ? bank.maxCredits.toLocaleString() : "-"}
         </span>
       </div>
       <div className="swatches">
@@ -185,18 +229,6 @@ export function Palette({
             aria-pressed={index === colorIndex}
           />
         ))}
-        <button
-          className={`swatch eraser${colorIndex === ERASER_INDEX ? " selected" : ""}`}
-          onClick={() => onColor(ERASER_INDEX)}
-          aria-label="Eraser: left click deletes a cube (costs credits)"
-          aria-pressed={colorIndex === ERASER_INDEX}
-          title="Eraser"
-        >
-          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-            <path d="M16.2 3.4a2 2 0 0 1 2.8 0l1.6 1.6a2 2 0 0 1 0 2.8L11 17.4H6.6L3.4 14.2a2 2 0 0 1 0-2.8Z" fill="#ff8fb1" />
-            <path d="M8.2 9.4l6.4 6.4M6.6 17.4H20" stroke="#fff" strokeWidth="1.8" strokeLinecap="round" fill="none" />
-          </svg>
-        </button>
       </div>
     </div>
   );
@@ -299,7 +331,7 @@ export function ChatPanel({ onToast, isOwnName }: { onToast: (message: string) =
 
 /**
  * Right-side event cards: live Rush Hour countdown (and the next upcoming one), Territory Wars with a
- * leaderboard popover, and Landmark of the Week with a Teleport button. Each card has a × that hides it for this session.
+ * leaderboard popover, and the day's half-price landmark with a Teleport button. Each card has a × that hides it for this session.
  */
 export function EventBanner({
   events,
@@ -368,8 +400,8 @@ export function EventBanner({
         }
         return (
           <div key={event.id} className="panel chip">
-            <strong>Landmark of the Week</strong>
-            <span>{event.rules.name}</span>
+            <strong>Half price</strong>
+            <span>at {event.rules.name}, ends in {formatCountdown(Date.parse(event.endsAt) - now)}</span>
             <button className="panel-button on small" onClick={() => onTeleport(event.rules)}>Teleport</button>
             {closeButton(event.id)}
           </div>

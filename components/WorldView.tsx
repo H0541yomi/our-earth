@@ -2,21 +2,27 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type P5 from "p5";
-import { CUBE_LOAD_RADIUS_METERS, CUBE_POLL_MILLISECONDS, PALETTE, ERASER_INDEX, MAX_BUILD_HEIGHT_CUBES, FEATURES } from "@/lib/constants";
+import { CUBE_LOAD_RADIUS_METERS, CUBE_POLL_MILLISECONDS, PALETTE, MAX_BUILD_HEIGHT_CUBES, FEATURES, LIKES_PER_DAY, UNDO_SECONDS } from "@/lib/constants";
 import { cellCenter, cellKey, fromLocalMeters } from "@/lib/grid";
-import { ApiRequestError, creditsAt, getJson, messageForError, postJson, shortOfCreditsMessage, type HeldBank } from "@/lib/client/api";
-import { clampPitch, LOOK_RADIANS_PER_PIXEL } from "@/lib/client/placement";
-import { createWorld, createWorldSketch, mergeForeignGhosts, type GhostBlock, type GhostVisibility } from "@/lib/client/worldSketch";
+import { ApiRequestError, creditsAt, getJson, messageForError, postJson, type HeldBank } from "@/lib/client/api";
+import { clampPitch, LOOK_RADIANS_PER_PIXEL, type Slot } from "@/lib/client/placement";
+import { forgetWorld, saveWorld } from "@/lib/client/savedView";
+import {
+  createWorld, createWorldSketch, mergeForeignGhosts, refreshConnectedGhosts, type GhostBlock, type GhostVisibility,
+} from "@/lib/client/worldSketch";
 import type {
-  CostResponse, CreditBank, Cube, CubesResponse, GhostResponse, PlaceRequest, PlaceResponse, RemoveGhostRequest, RemoveRequest, RemoveResponse,
-  ReportRequest,
+  CostResponse, CreditBank, Cube, CubesResponse, GhostResponse, LikeRequest, LikeResponse, PlaceRequest, PlaceResponse, RefreshGhostsRequest, RemoveGhostRequest,
+  RemoveRequest, RemoveResponse, ReportRequest,
 } from "@/lib/types";
 import { GhostVisibilityMenu, Modal } from "./Hud";
 import Minimap from "./Minimap";
 
-export type WorldStart = { latitude: number; longitude: number; heading: number; key: number };
+/** Where to enter the world. `up` (eye height, meters) and `pitch` (radians) are set when restoring a saved spot after a reload. */
+export type WorldStart = { latitude: number; longitude: number; heading: number; key: number; up?: number; pitch?: number };
 
 const FULL_REFRESH_MILLISECONDS = 30_000;
+/** Ghosts are fetched on every this-many-th cube poll (every 4.5 s): a full list can be thousands of ghosts, and they last 20 minutes. */
+const GHOST_POLL_EVERY = 3;
 /** Moving this far from the last full load triggers another full load, so the loaded box stays around the player. */
 const FULL_REFRESH_DISTANCE_METERS = 50;
 /** Float precision and the flat-Earth math both degrade with distance, so past this we move the origin to the player. */
@@ -29,13 +35,27 @@ const HELP_SEEN_KEY = "our-earth:help-seen";
 /** localStorage key for the player's ghost visibility choice. */
 const GHOST_VISIBILITY_KEY = "our-earth:ghost-visibility";
 
+/** Creates the World for an entry point, restoring eye height and pitch when the entry is a saved spot. */
+function worldFor(start: WorldStart) {
+  const world = createWorld({ latitude: start.latitude, longitude: start.longitude }, start.heading, savedGhostVisibility());
+  if (start.up !== undefined) world.position = { ...world.position, up: start.up };
+  if (start.pitch !== undefined) world.pitch = clampPitch(start.pitch);
+  return world;
+}
+
 /** Reads the saved ghost visibility, defaulting to public so players see each other's blueprints. */
 function savedGhostVisibility(): GhostVisibility {
   const saved = localStorage.getItem(GHOST_VISIBILITY_KEY);
   return saved === "none" || saved === "private" ? saved : "public";
 }
-/** Wheel events closer together than this count as one notch, so one notch (or a trackpad flick burst) moves one color. */
-const WHEEL_STEP_MILLISECONDS = 90;
+/** Color scrolling: the first wheel event after this long a pause always moves one color (a single mouse notch). */
+const WHEEL_IDLE_MILLISECONDS = 250;
+/** While scrolling continues, another step needs this much scroll (in pixels) and at least this long since the last step. */
+const WHEEL_PIXELS_PER_STEP = 150;
+const WHEEL_STEP_MILLISECONDS = 200;
+/** Pixels per wheel "line" or "page", for browsers (Firefox) that report wheel deltas in those units. */
+const WHEEL_LINE_PIXELS = 40;
+const WHEEL_PAGE_PIXELS = 800;
 
 type Props = {
   start: WorldStart;
@@ -47,6 +67,8 @@ type Props = {
   onColor: (index: number) => void;
   onBank: (bank: CreditBank) => void;
   onNoCredits: () => void;
+  /** Called whenever an action is refused for lack of credits, so the balance can shake. */
+  onShortOfCredits: () => void;
 };
 
 /** Returns true while the player is typing in a field, so game keys must be ignored. */
@@ -59,7 +81,8 @@ function isTyping(): boolean {
 /**
  * Full-screen first-person p5 WEBGL world for placing cubes. Click to lock the mouse, fly with
  * WASD/Space/Shift (Ctrl to sprint), aim with the center crosshair, left click to place, right click to delete, wheel to
- * change color, G for free ghost blocks (shared, fade after 15 s; click one outside ghost mode to build it for real), R to report.
+ * change color, G for free ghost blocks (shared, fade after 20 min unless you keep building onto their structure, or when their builder goes offline; click one outside
+ * ghost mode to build it for real), E to give someone's cube kudos (pays its builder if online), R to report.
  * The top-right ghost menu picks which ghost blocks show (none, private, public). Loads and polls nearby cubes and ghosts, shows a
  * minimap (click it to go back to the globe) and the player's coordinates. Esc frees the mouse so HUD elements can be clicked;
  * the ? button opens the controls help, which also opens by itself on the first visit.
@@ -69,7 +92,7 @@ export default function WorldView(props: Props) {
   const wrapper = useRef<HTMLDivElement>(null);
   const canvasHost = useRef<HTMLDivElement>(null);
   const sketchRef = useRef<P5 | null>(null);
-  const worldRef = useRef(createWorld({ latitude: start.latitude, longitude: start.longitude }, start.heading, savedGhostVisibility()));
+  const worldRef = useRef(worldFor(start));
   const latest = useRef(props);
   const [locked, setLocked] = useState(false);
   const [ghostMode, setGhostMode] = useState(false);
@@ -108,11 +131,14 @@ export default function WorldView(props: Props) {
     let lastFullPosition = { east: 0, north: 0 };
     let latestId = 0;
     let busy = false;
+    let pollCount = 0;
     // Price of a cube around the player (null until the first answer), and where/when it was read.
     let cost: number | null = null;
     let costPosition: { east: number; north: number } | null = null;
     let costFetchedAt = 0;
     let costBusy = false;
+    // My most recent placement (id and local time), so deleting it within UNDO_SECONDS skips the local "not enough credits" check.
+    let lastPlaced: { id: number; at: number } | null = null;
 
     world.onHover = setHover;
 
@@ -128,7 +154,7 @@ export default function WorldView(props: Props) {
     if (host) resizeObserver.observe(host);
 
     // Keyboard: WASD/Space/Shift are held keys the sketch reads each frame; R reports the aimed cube.
-    /** Records a held key (unless typing); G toggles ghost mode, and R and Space work while locked. */
+    /** Records a held key (unless typing); G toggles ghost mode, and E (kudos), R (report) and Space work while locked. */
     const onKeyDown = (event: KeyboardEvent) => {
       if (isTyping()) {
         world.keys.clear();
@@ -142,6 +168,7 @@ export default function WorldView(props: Props) {
       if (!world.locked) return;
       if (event.code === "Space") event.preventDefault();
       if (event.code === "KeyR" && !event.repeat) void reportAimedCube();
+      if (event.code === "KeyE" && !event.repeat) void likeAimedCube();
     };
     /** Forgets a released key. */
     const onKeyUp = (event: KeyboardEvent) => world.keys.delete(event.code);
@@ -162,29 +189,42 @@ export default function WorldView(props: Props) {
       else world.keys.clear();
     };
     /**
-     * Unlocked: a click on the world (not on a button or HUD element marked data-hud) asks for pointer lock.
-     * Locked: right click deletes with any brush; left click deletes with the eraser, otherwise places (a ghost block in ghost mode).
+     * Unlocked: a click anywhere on screen that is not part of the HUD (a button, field, link, panel, or data-hud element) asks
+     * for pointer lock. Listened for on the window, so clicks anywhere count, not only those inside the 3D view's element.
+     * Locked: right click deletes; left click places (a ghost block in ghost mode).
      */
     const onMouseDown = (event: MouseEvent) => {
-      if ((event.button !== 0 && event.button !== 2) || (event.target as Element).closest("button, [data-hud]")) return;
+      if ((event.button !== 0 && event.button !== 2) || (event.target as Element).closest("button, input, a, .panel, [data-hud]")) return;
       if (!world.locked) {
         if (event.button === 0) sketchRef.current?.requestPointerLock();
-      } else if (event.button === 2 || latest.current.colorIndex === ERASER_INDEX) void removeAimed();
+      } else if (event.button === 2) void removeAimed();
       else if (world.ghostMode) void placeGhost();
       else void placeCube();
     };
     /** Stops the browser menu so right click can delete. */
     const onContextMenu = (event: MouseEvent) => event.preventDefault();
+    let lastWheelAt = 0;
     let lastWheelStepAt = 0;
-    /** Moves the selected brush (16 colors, then the eraser) one step per wheel notch (down is next, up is previous), wrapping around. */
+    let wheelPixels = 0;
+    /**
+     * Moves the selected color (up is next, down is previous, wrapping around): one step for the first wheel event after
+     * a pause, then one per WHEEL_PIXELS_PER_STEP of further scrolling, at most every WHEEL_STEP_MILLISECONDS, so a long
+     * spin or a trackpad swipe does not race through the palette.
+     */
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
+      if (event.deltaY === 0) return;
       const now = performance.now();
-      if (event.deltaY === 0 || now - lastWheelStepAt < WHEEL_STEP_MILLISECONDS) return;
+      const pixels = event.deltaY * (event.deltaMode === 1 ? WHEEL_LINE_PIXELS : event.deltaMode === 2 ? WHEEL_PAGE_PIXELS : 1);
+      const fresh = now - lastWheelAt > WHEEL_IDLE_MILLISECONDS;
+      lastWheelAt = now;
+      if (fresh || Math.sign(pixels) !== Math.sign(wheelPixels)) wheelPixels = 0; // a new gesture, or the direction flipped
+      wheelPixels += pixels;
+      const ready = fresh || (Math.abs(wheelPixels) >= WHEEL_PIXELS_PER_STEP && now - lastWheelStepAt >= WHEEL_STEP_MILLISECONDS);
+      if (!ready) return;
       lastWheelStepAt = now;
-      // ponytail: a trackpad flick steps about every 90 ms until it ends; add delta accumulation if that feels too fast.
-      const brushCount = PALETTE.length + 1; // the eraser is the last brush
-      latest.current.onColor((latest.current.colorIndex + Math.sign(event.deltaY) + brushCount) % brushCount);
+      wheelPixels = 0;
+      latest.current.onColor((latest.current.colorIndex - Math.sign(pixels) + PALETTE.length) % PALETTE.length);
     };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
@@ -192,7 +232,7 @@ export default function WorldView(props: Props) {
     window.addEventListener("mousemove", onMouseMove);
     document.addEventListener("pointerlockchange", onLockChange);
     const wrapperElement = wrapper.current;
-    wrapperElement?.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("mousedown", onMouseDown);
     wrapperElement?.addEventListener("contextmenu", onContextMenu);
     wrapperElement?.addEventListener("wheel", onWheel, { passive: false });
 
@@ -214,7 +254,7 @@ export default function WorldView(props: Props) {
       try {
         const data = await getJson<CubesResponse>(
           `/api/cubes?south=${south}&west=${west}&north=${northEdge}&east=${eastEdge}${full ? "" : `&since=${latestId}`}` +
-            (world.ghostVisibility === "public" ? "&ghosts=1" : ""),
+            (world.ghostVisibility !== "none" && pollCount++ % GHOST_POLL_EVERY === 0 ? "&ghosts=1" : ""),
         );
         if (cancelled || world.origin !== origin) return; // origin moved mid-request; next tick refetches
         if (full) {
@@ -268,29 +308,37 @@ export default function WorldView(props: Props) {
         needsFull = true;
         costPosition = null;
       }
-      setCoordinates(fromLocalMeters(world.origin, world.position.east, world.position.north));
+      const here = fromLocalMeters(world.origin, world.position.east, world.position.north);
+      setCoordinates(here);
+      saveWorld({ ...here, up: world.position.up, heading: (world.yaw * 180) / Math.PI, pitch: world.pitch });
       const movedAway = !costPosition || Math.hypot(east - costPosition.east, north - costPosition.north) > COST_REFRESH_DISTANCE_METERS;
       if (!costBusy && (movedAway || Date.now() - costFetchedAt > COST_REFRESH_MILLISECONDS)) void refreshCost();
       const current = latest.current.bank;
       world.canAfford = cost === null || !current || creditsAt(current, Date.now()) >= cost;
     }, 250);
 
-    /** Returns true (after a toast) when the balance is known to be below the local price, so the click should not hit the server. */
+    /** Toasts "Not enough credits! (balance/price)" (just the first part while either is unknown) and shakes the balance. */
+    function showShortOfCredits() {
+      const { bank: current, onToast: toast, onShortOfCredits } = latest.current;
+      const amounts = current && cost !== null ? ` (${Math.floor(creditsAt(current, Date.now())).toLocaleString()}/${cost.toLocaleString()})` : "";
+      toast(`Not enough credits!${amounts}`);
+      onShortOfCredits();
+    }
+
+    /** Returns true (after showShortOfCredits) when the balance is known to be below the local price, so the click should not hit the server. */
     function outOfCredits(): boolean {
-      const { bank: current, onToast: toast } = latest.current;
-      const now = Date.now();
-      if (!current || cost === null || creditsAt(current, now) >= cost) return false;
-      toast(shortOfCreditsMessage(current, cost, now));
+      const current = latest.current.bank;
+      if (!current || cost === null || creditsAt(current, Date.now()) >= cost) return false;
+      showShortOfCredits();
       return true;
     }
 
     /** Shows the toast for a failed place/remove; on "no_credits" also re-reads the bank and the price, since the local copies were stale. */
     function reportFailure(error: unknown) {
-      latest.current.onToast(messageForError(error));
-      if (error instanceof ApiRequestError && error.code === "no_credits") {
-        latest.current.onNoCredits();
-        costFetchedAt = 0;
-      }
+      if (!(error instanceof ApiRequestError && error.code === "no_credits")) return latest.current.onToast(messageForError(error));
+      showShortOfCredits();
+      latest.current.onNoCredits();
+      costFetchedAt = 0;
     }
 
     /** Places a cube in the aimed slot: validates, inserts optimistically, POSTs, and rolls back with a toast on error. */
@@ -315,8 +363,10 @@ export default function WorldView(props: Props) {
         world.cubes.delete(temporaryId);
         world.cubes.set(response.cube.id, response.cube);
         world.dirty = true;
+        lastPlaced = { id: response.cube.id, at: Date.now() };
         latest.current.onBank(response);
         costFetchedAt = 0; // this placement counts toward the area's activity, so re-read the price
+        refreshStructure(target.slot);
       } catch (error) {
         world.cubes.delete(temporaryId);
         world.dirty = true;
@@ -329,7 +379,7 @@ export default function WorldView(props: Props) {
      * If sharing fails the ghost stays as a private one; if it was removed before sharing answered, the share is withdrawn.
      */
     async function placeGhost() {
-      const { onToast: toast, colorIndex: color } = latest.current;
+      const { onToast: toast, colorIndex: color, displayName: name } = latest.current;
       const target = world.target;
       if (!target) return;
       if (world.ghostVisibility === "none") return toast("Ghost blocks are hidden. Pick Private or Public in the ghost menu");
@@ -340,13 +390,14 @@ export default function WorldView(props: Props) {
       if (world.ghosts.get(key)?.mine) return;
       const center = cellCenter(row, column);
       const ghost: GhostBlock = {
-        cube: { id: 0, row, column, level, latitude: center.latitude, longitude: center.longitude, colorIndex: color, creatorName: "", placedAt: "" },
+        cube: { id: 0, row, column, level, latitude: center.latitude, longitude: center.longitude, colorIndex: color, creatorName: name, placedAt: "" },
         placedAt: Date.now(),
         mine: true,
         serverId: null,
       };
       world.ghosts.set(key, ghost);
       world.ghostsDirty = true;
+      refreshStructure(target.slot);
       try {
         const body: PlaceRequest = { latitude: center.latitude, longitude: center.longitude, level, colorIndex: color };
         const { id } = await postJson<GhostResponse>("/api/ghosts", body);
@@ -357,13 +408,24 @@ export default function WorldView(props: Props) {
       }
     }
 
+    /** Restarts my ghosts in the structure touching a block I just placed: locally now, and on the server (fire and forget). */
+    function refreshStructure(slot: Slot) {
+      const ghostIds = refreshConnectedGhosts(world, slot, Date.now());
+      if (ghostIds.length === 0) return;
+      const body: RefreshGhostsRequest = { ghostIds };
+      void postJson("/api/ghosts/refresh", body).catch(() => {});
+    }
+
     /** Removes one of my shared ghosts from the server early. Fire and forget: it expires on its own anyway. */
     async function withdrawGhost(ghostId: number) {
       const body: RemoveGhostRequest = { ghostId };
       await postJson("/api/ghosts/remove", body).catch(() => {});
     }
 
-    /** Right click: removes the aimed ghost block for free, or deletes the aimed real cube for the spot's price (optimistic, rolled back on error). */
+    /**
+     * Right click: removes the aimed ghost block for free, or deletes the aimed real cube for the spot's price (optimistic, rolled
+     * back on error). Deleting my latest cube within UNDO_SECONDS is an undo: free, and refunds what I paid for it.
+     */
     async function removeAimed() {
       const { onToast: toast } = latest.current;
       const cube = world.target?.cube;
@@ -378,7 +440,8 @@ export default function WorldView(props: Props) {
         return;
       }
       if (cube.id < 0) return toast("Wait for that cube to finish placing");
-      if (outOfCredits()) return;
+      const isUndo = lastPlaced?.id === cube.id && Date.now() - lastPlaced.at < UNDO_SECONDS * 1000; // the server has the final say
+      if (!isUndo && outOfCredits()) return;
       world.cubes.delete(cube.id);
       world.dirty = true;
       try {
@@ -392,6 +455,23 @@ export default function WorldView(props: Props) {
           world.dirty = true;
         }
         reportFailure(error);
+      }
+    }
+
+    /** Gives the cube under the crosshair kudos (someone else's, once) and says how many credits its builder got and how many kudos are left today. */
+    async function likeAimedCube() {
+      const { onToast: toast, displayName: name } = latest.current;
+      const cube = world.target?.cube;
+      if (!cube || cube.id === 0) return;
+      if (cube.id < 0) return toast("Wait for that cube to finish placing");
+      if (cube.creatorName === name) return toast("You can't give your own cube kudos");
+      try {
+        const body: LikeRequest = { cubeId: cube.id };
+        const { creditsAwarded, usedToday } = await postJson<LikeResponse>("/api/cubes/like", body);
+        toast(`Gave ${cube.creatorName} ${creditsAwarded.toLocaleString()} credits (${usedToday}/${LIKES_PER_DAY})`);
+      } catch (error) {
+        const ownMessage = error instanceof ApiRequestError && ["conflict", "invalid", "rate_limited"].includes(error.code);
+        toast(ownMessage ? (error as ApiRequestError).message : messageForError(error));
       }
     }
 
@@ -415,13 +495,14 @@ export default function WorldView(props: Props) {
       cancelled = true;
       clearInterval(pollTimer);
       clearInterval(housekeepingTimer);
+      forgetWorld(); // leaving the world (not reloading, which skips cleanup): the next load opens on the globe
       resizeObserver.disconnect();
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
       window.removeEventListener("mousemove", onMouseMove);
       document.removeEventListener("pointerlockchange", onLockChange);
-      wrapperElement?.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("mousedown", onMouseDown);
       wrapperElement?.removeEventListener("contextmenu", onContextMenu);
       wrapperElement?.removeEventListener("wheel", onWheel);
       if (document.pointerLockElement) document.exitPointerLock();
@@ -444,11 +525,12 @@ export default function WorldView(props: Props) {
     <div className="world" ref={wrapper} data-locked={locked}>
       <div ref={canvasHost} className="fill" />
       {locked && <div className="crosshair" aria-hidden="true" />}
-      {locked && hover && (
+      {locked && hover && (hover.id !== 0 || FEATURES.names) && (
         <div className="panel crosshair-tip">
           {FEATURES.names && <strong>{hover.creatorName}</strong>}
-          <span>{new Date(hover.placedAt).toLocaleString()}</span>
-          {reportable && <span className="muted">R to report</span>}
+          {hover.id !== 0 && <span>{new Date(hover.placedAt).toLocaleString()}</span>}
+          {reportable && <span className="muted">E - kudos</span>}
+          {reportable && <span className="muted">R - report</span>}
         </div>
       )}
       <Minimap worldRef={worldRef} onClick={backToGlobe} />
@@ -465,19 +547,16 @@ export default function WorldView(props: Props) {
       {helpOpen && (
         <Modal title="How to play" onClose={closeHelp}>
           <dl className="controls">
-            <dt>Mouse</dt><dd>look around</dd>
             <dt>W A S D</dt><dd>move</dd>
             <dt>Space / Shift</dt><dd>fly up / down</dd>
-            <dt>Ctrl</dt><dd>hold to fly faster</dd>
-            <dt>Left click</dt><dd>place a cube (costs credits{cost !== null ? `: ${cost.toLocaleString()} here` : ""})</dd>
-            <dt>Right click</dt><dd>delete a cube (same price)</dd>
-            <dt>Eraser brush</dt><dd>left click deletes too</dd>
-            <dt>Scroll</dt><dd>change color / eraser</dd>
-            <dt>G</dt><dd>ghost mode: free blueprint blocks that fade after 15 s; click one with G off to build it</dd>
-            <dt>Ghost menu</dt><dd>top right: None hides all ghost blocks, Private only shows yours, Public shows everyone&apos;s</dd>
-            <dt>R</dt><dd>report the cube you aim at</dd>
-            <dt>Esc</dt><dd>free the mouse to use the buttons</dd>
-            <dt>Minimap</dt><dd>click it to go back to the globe</dd>
+            <dt>Ctrl</dt><dd>fly faster</dd>
+            <dt>Left click</dt><dd>place</dd>
+            <dt>Right click</dt><dd>delete</dd>
+            <dt>Scroll</dt><dd>change color</dd>
+            <dt>G</dt><dd>ghost block mode</dd>
+            <dt>E</dt><dd>give kudos</dd>
+            <dt>R</dt><dd>report a cube</dd>
+            <dt>Esc</dt><dd>free the mouse</dd>
           </dl>
           <button className="panel-button" onClick={closeHelp}>Got it</button>
         </Modal>

@@ -3,6 +3,7 @@ import { SECONDS_PER_BASE_COST } from "../constants";
 import { query } from "../db";
 import type { EventsResponse, GameEvent, LeaderboardEntry, TerritoryWarsRules } from "../types";
 import { ApiFailure, isRecord } from "./http";
+import { landmarkOfTheDay } from "./landmarks";
 
 type EventRow = { id: string; type: GameEvent["type"]; title: string; starts_at: Date; ends_at: Date; rules: GameEvent["rules"] };
 
@@ -33,10 +34,10 @@ async function leaderboardFor(event: GameEvent & { type: "territory_wars" }): Pr
   return rows.map((row) => ({ displayName: row.display_name, cubes: Number(row.cubes) }));
 }
 
-/** Builds the GET /api/events response: events active now or starting within 7 days, current cooldown, standings. */
+/** Builds the GET /api/events response: today's landmark, events active now or starting within 7 days, current cooldown, standings. */
 export async function listEvents(): Promise<EventsResponse> {
   const rows = await query<EventRow>("select * from events where ends_at > now() and starts_at < now() + interval '7 days' order by starts_at");
-  const events = rows.map(toEvent);
+  const events = [landmarkOfTheDay(), ...rows.map(toEvent)];
   const started = events.filter((event) => event.type === "territory_wars" && Date.parse(event.startsAt) <= Date.now());
   const leaderboards = await Promise.all(
     started.map(async (event) => ({ eventId: event.id, entries: await leaderboardFor(event as GameEvent & { type: "territory_wars" }) })),
@@ -56,7 +57,7 @@ export async function createEvent(body: unknown): Promise<GameEvent> {
   const rulesValid =
     (type === "rush_hour" && finiteNumbers(rules, ["cooldownSeconds"])) ||
     (type === "territory_wars" && typeof rules.name === "string" && finiteNumbers(rules, ["south", "west", "north", "east"])) ||
-    (type === "landmark_of_the_week" && typeof rules.name === "string" && finiteNumbers(rules, ["latitude", "longitude", "heading"]));
+    (type === "landmark_of_the_week" && typeof rules.name === "string" && finiteNumbers(rules, ["latitude", "longitude", "heading", "radiusMeters"]));
   const start = typeof startsAt === "string" ? Date.parse(startsAt) : NaN;
   const end = typeof endsAt === "string" ? Date.parse(endsAt) : NaN;
   if (!rulesValid || typeof title !== "string" || !title.trim() || !(start < end)) throw new ApiFailure(400, "invalid", "invalid event");

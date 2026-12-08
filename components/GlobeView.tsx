@@ -6,8 +6,9 @@ import * as maplibregl from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { ApiRequestError, getJson, messageForError } from "@/lib/client/api";
 import { drawCellTops, simplifyMapStyle, MAP_STYLE_URL } from "@/lib/client/mapTops";
+import { saveGlobe, savedGlobe } from "@/lib/client/savedView";
 import { fromLocalMeters } from "@/lib/grid";
-import type { CellTop, TeleportResponse, TopsResponse } from "@/lib/types";
+import type { CellTop, Place, PlacesResponse, TeleportResponse, TopsResponse } from "@/lib/types";
 import { Modal } from "./Hud";
 
 // The bundler cannot follow MapLibre's worker import, so the worker is copied to /public by the postinstall script.
@@ -22,6 +23,59 @@ const TOPS_MAX_SPAN_DEGREES = 0.05;
 const CLOSE_ZOOM = 17.5;
 /** Teleports land this many meters south of the target, facing north, so the player starts looking at the cubes instead of inside them. */
 const TELEPORT_STANDOFF_METERS = 12;
+/** Typing pauses this long before place suggestions are fetched, so one word sends one request, not one per key. */
+const SUGGEST_DELAY_MILLISECONDS = 250;
+const MAX_SUGGESTIONS = 8;
+/** Photon's free public server is sometimes slow or down; past this its answer is dropped and our own town list is used. */
+const PHOTON_TIMEOUT_MILLISECONDS = 3000;
+/** After Photon fails, typing skips it (straight to the town list) for this long, so a Photon outage does not slow every keystroke. */
+const PHOTON_RETRY_MILLISECONDS = 60_000;
+/** Date.now() before which Photon is skipped; set when it fails. Shared by every search box on the page. */
+let photonSkippedUntil = 0;
+
+type PhotonFeature = { geometry: { coordinates: [number, number] }; properties: Record<string, string | undefined> };
+
+/** Asks Photon (OpenStreetMap search built for search-as-you-type) for landmarks, streets and small towns matching partly typed text. */
+async function photonPlaces(text: string, signal: AbortSignal): Promise<Place[]> {
+  const response = await fetch(`https://photon.komoot.io/api/?limit=${MAX_SUGGESTIONS}&q=${encodeURIComponent(text)}`, {
+    signal: AbortSignal.any([signal, AbortSignal.timeout(PHOTON_TIMEOUT_MILLISECONDS)]),
+  });
+  const { features } = (await response.json()) as { features: PhotonFeature[] };
+  return features.map(({ geometry, properties }) => {
+    const name = properties.name ?? properties.street ?? properties.city ?? "Unnamed place";
+    const detail = [properties.city, properties.state, properties.country].filter((part) => part && part !== name);
+    return { name, detail: [...new Set(detail)].join(", "), latitude: geometry.coordinates[1], longitude: geometry.coordinates[0] };
+  });
+}
+
+/**
+ * Returns suggestions for partly typed text: Photon's (landmarks, streets, towns) when it answers in time with any,
+ * otherwise our own town list's (/api/places, always up). Null when a newer query cancelled this one.
+ */
+async function suggestPlaces(text: string, signal: AbortSignal): Promise<Place[] | null> {
+  if (Date.now() >= photonSkippedUntil) {
+    const found = await photonPlaces(text, signal).catch(() => null);
+    if (signal.aborted) return null;
+    if (found?.length) return found;
+    if (!found) photonSkippedUntil = Date.now() + PHOTON_RETRY_MILLISECONDS;
+  }
+  const fallback = await getJson<PlacesResponse>(`/api/places?q=${encodeURIComponent(text)}`).then((data) => data.places, () => []);
+  return signal.aborted ? null : fallback;
+}
+
+/** Zooming out stops once the globe's diameter is this share of the map's shorter side. */
+const MIN_GLOBE_DIAMETER_SHARE = 0.57;
+
+/**
+ * Returns the min zoom at which the globe's diameter is MIN_GLOBE_DIAMETER_SHARE of the map's shorter side. MapLibre draws
+ * the globe with radius worldSize / 2π / cos(center latitude), worldSize = 512 · 2^zoom, and already shifts its min zoom by
+ * the same latitude term, so the value here is the equator one and holds at every latitude.
+ */
+function minimumZoom(map: maplibregl.Map): number {
+  const container = map.getContainer();
+  const radiusPixels = (Math.min(container.clientWidth, container.clientHeight) * MIN_GLOBE_DIAMETER_SHARE) / 2;
+  return Math.log2((radiusPixels * 2 * Math.PI) / 512);
+}
 
 /** Returns true if the user asked the OS for reduced motion. */
 function prefersReducedMotion(): boolean {
@@ -42,7 +96,7 @@ type Props = {
  * The globe screen: a MapLibre map in globe projection with a light, Google-Maps-like OpenStreetMap style
  * (no keys), a transparent p5 overlay that shows the top cube of every grid cell once zoomed in, a drag-to-enter pin, and
  * a map button that opens navigation: teleport into the world at a random cube or the busiest building spot, or search
- * a place on Nominatim and fly the globe there.
+ * a place (suggestions appear while typing; pick one with the mouse or the arrow keys and Enter) and fly the globe there.
  */
 export default function GlobeView({ active, flyTarget, onDropAvatar, onToast }: Props) {
   const mapContainer = useRef<HTMLDivElement>(null);
@@ -53,8 +107,10 @@ export default function GlobeView({ active, flyTarget, onDropAvatar, onToast }: 
   const toastRef = useRef(onToast);
   const [canDrop, setCanDrop] = useState(false);
   const [dragPoint, setDragPoint] = useState<{ x: number; y: number } | null>(null);
-  const searchingRef = useRef(false);
   const [query, setQuery] = useState("");
+  const [places, setPlaces] = useState<Place[]>([]);
+  /** Which suggestion the arrow keys have highlighted (-1 = none: Enter takes the first). */
+  const [highlighted, setHighlighted] = useState(-1);
   const [navigationOpen, setNavigationOpen] = useState(false);
   const [teleporting, setTeleporting] = useState(false);
   const closeNavigation = useCallback(() => setNavigationOpen(false), []);
@@ -67,6 +123,23 @@ export default function GlobeView({ active, flyTarget, onDropAvatar, onToast }: 
     activeRef.current = active;
     if (active) mapRef.current?.resize();
   }, [active]);
+
+  // Place suggestions for the search text, fetched after typing pauses; a newer query cancels the older one.
+  useEffect(() => {
+    const text = query.trim();
+    if (text.length < 2) return;
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      const found = await suggestPlaces(text, controller.signal);
+      if (!found) return;
+      setPlaces(found);
+      setHighlighted(-1);
+    }, SUGGEST_DELAY_MILLISECONDS);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [query]);
 
   // Fly to a requested place (the world's "Back to globe"); if the map is not ready yet the request is dropped.
   useEffect(() => {
@@ -81,14 +154,26 @@ export default function GlobeView({ active, flyTarget, onDropAvatar, onToast }: 
   useEffect(() => {
     let cancelled = false;
     let sketch: P5 | undefined;
+    const saved = savedGlobe(); // a reload reopens the globe where it was left
     const map = new maplibregl.Map({
       container: mapContainer.current!,
       style: MAP_STYLE_URL,
-      center: [-71.06, 42.36],
-      zoom: 1.6,
+      center: saved ? [saved.longitude, saved.latitude] : [-71.06, 42.36],
+      zoom: saved?.zoom ?? 1.6,
       attributionControl: { compact: false },
     });
     mapRef.current = map;
+    /** Keeps the zoom-out limit matched to the window size, so the globe never shrinks past one on-screen size. */
+    const capZoomOut = () => {
+      const limit = minimumZoom(map);
+      if (Number.isFinite(limit) && Math.abs(limit - map.getMinZoom()) > 0.01) map.setMinZoom(limit); // skip a zero-size container
+    };
+    capZoomOut();
+    map.on("resize", capZoomOut);
+    map.on("moveend", () => {
+      const { lat, lng } = map.getCenter();
+      saveGlobe({ latitude: lat, longitude: lng, zoom: map.getZoom() });
+    });
     map.on("style.load", () => {
       map.setProjection({ type: "globe" });
       simplifyMapStyle(map);
@@ -171,22 +256,47 @@ export default function GlobeView({ active, flyTarget, onDropAvatar, onToast }: 
     }
   }
 
-  /** Looks the search text up on OpenStreetMap Nominatim and flies there. Runs only on submit, never as autocomplete (usage policy). */
-  async function search(event: React.FormEvent) {
-    event.preventDefault();
-    const map = mapRef.current;
-    if (!map || !query.trim() || searchingRef.current) return;
-    searchingRef.current = true;
+  /** Updates the search text; clearing it (or a single letter) also clears the suggestions. */
+  function changeQuery(value: string) {
+    setQuery(value);
+    if (value.trim().length < 2) setPlaces([]);
+  }
+
+  /** Closes navigation and flies the globe to a picked place. */
+  function goToPlace(place: Place) {
+    setNavigationOpen(false);
+    setQuery("");
+    setPlaces([]);
+    mapRef.current?.flyTo({ center: [place.longitude, place.latitude], zoom: CLOSE_ZOOM, duration: prefersReducedMotion() ? 0 : 2500 });
+  }
+
+  /** Arrow keys move the highlight through the suggestions (wrapping); Enter goes to the highlighted one, or the first. */
+  function onSearchKeyDown(event: React.KeyboardEvent<HTMLInputElement>) {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (places.length === 0) return;
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      setHighlighted((index) => (index < 0 ? (step > 0 ? 0 : places.length - 1) : (index + step + places.length) % places.length));
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      const place = places[Math.max(0, highlighted)];
+      if (place) goToPlace(place);
+      else if (query.trim()) void searchOnce(query.trim());
+    }
+  }
+
+  /**
+   * With no suggestions to pick, looks the text up once on OpenStreetMap Nominatim (one lookup per Enter, which its
+   * usage policy allows, unlike search-as-you-type) and goes there.
+   */
+  async function searchOnce(text: string) {
     try {
-      const response = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(query.trim())}`);
-      const [match] = (await response.json()) as { lat: string; lon: string }[];
-      if (!match) throw new Error("not found");
-      setNavigationOpen(false);
-      map.flyTo({ center: [Number(match.lon), Number(match.lat)], zoom: CLOSE_ZOOM, duration: prefersReducedMotion() ? 0 : 2500 });
+      const response = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(text)}`);
+      const [match] = (await response.json()) as { lat: string; lon: string; name?: string }[];
+      if (!match) return onToast("Place not found");
+      goToPlace({ name: match.name ?? text, detail: "", latitude: Number(match.lat), longitude: Number(match.lon) });
     } catch {
-      onToast("Place not found");
-    } finally {
-      searchingRef.current = false;
+      onToast("Search is not answering. Try again");
     }
   }
 
@@ -246,15 +356,39 @@ export default function GlobeView({ active, flyTarget, onDropAvatar, onToast }: 
               <span className="muted">Teleport to where the most players are building</span>
             </button>
           </div>
-          <form onSubmit={search}>
+          <div className="place-search">
             <input
               value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder="Search a place and press Enter"
+              onChange={(event) => changeQuery(event.target.value)}
+              onKeyDown={onSearchKeyDown}
+              placeholder="Search a place"
               aria-label="Search a place"
+              role="combobox"
+              aria-expanded={places.length > 0}
+              aria-controls="place-suggestions"
+              aria-activedescendant={highlighted >= 0 ? `place-${highlighted}` : undefined}
+              autoComplete="off"
               autoFocus
             />
-          </form>
+            {places.length > 0 && (
+              <ul id="place-suggestions" className="place-suggestions" role="listbox" aria-label="Places">
+                {places.map((place, index) => (
+                  <li
+                    key={`${place.latitude},${place.longitude},${index}`}
+                    id={`place-${index}`}
+                    role="option"
+                    aria-selected={index === highlighted}
+                    className={index === highlighted ? "highlighted" : undefined}
+                    onMouseEnter={() => setHighlighted(index)}
+                    onClick={() => goToPlace(place)}
+                  >
+                    <strong>{place.name}</strong>
+                    {place.detail && <span className="muted">{place.detail}</span>}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
         </Modal>
       )}
       {active && canDrop && (

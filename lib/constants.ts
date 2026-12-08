@@ -15,10 +15,32 @@ export const SECONDS_PER_BASE_COST = 30;
 /** Most credits a player can bank: 30 minutes of earning (60 ordinary cubes, about 4 in Midtown Manhattan). New players start full. */
 export const MAX_CREDITS = 6000;
 
-/** Ghost blocks (free, shared blueprint blocks) fade out and disappear this long after they are placed. */
-export const GHOST_LIFETIME_SECONDS = 15;
+/** Deleting your most recently placed cube within this long refunds what you paid for it (an undo), instead of charging. */
+export const UNDO_SECONDS = 5;
+
+/**
+ * Kudos (called likes in the code and database): giving one pays the cube's builder this many times the spot's price
+ * at that moment, if they are online.
+ */
+export const LIKE_REWARD_MULTIPLIER = 6;
+/**
+ * When true, a like from the builder's own network (same home or school Wi-Fi, which shares one public IP) still counts
+ * but pays nothing, so a second window or device cannot farm credits. Off for now.
+ */
+export const LIKE_SAME_NETWORK_CHECK = false;
+/** Kudos each player can give per day, across all cubes; the day resets at midnight New York time, like the landmark rotation. */
+export const LIKES_PER_DAY = 5;
+/** A player counts as online for this long after their last request (the game refreshes /api/me every minute). */
+export const ONLINE_SECONDS = 120;
+
+/**
+ * Ghost blocks (free, shared blueprint blocks) fade out and disappear this long after they are placed, unless their owner
+ * places another block (ghost or real) touching the same connected structure, which restarts the clock for all of it.
+ * They also disappear when their builder goes offline (see ONLINE_SECONDS), and do not come back when they return.
+ */
+export const GHOST_LIFETIME_SECONDS = 20 * 60;
 /** Most ghost blocks one player can have alive at once, so a spammer cannot flood everyone's public view. */
-export const MAX_LIVE_GHOSTS_PER_PLAYER = 200;
+export const MAX_LIVE_GHOSTS_PER_PLAYER = 8000;
 
 /** Highest stack level allowed; level 0 sits on the ground. */
 export const MAX_BUILD_HEIGHT_CUBES = 100;
@@ -31,8 +53,14 @@ export const CUBE_POLL_MILLISECONDS = 1500;
 export const CHAT_POLL_MILLISECONDS = 1500;
 export const EVENTS_POLL_MILLISECONDS = 30_000;
 
-/** UI hidden for now (code and API stay in place). Flip to true to bring a feature back. `names`: the player-name chip and cube creator names. */
-export const FEATURES = { chat: false, events: false, names: false } as const;
+/**
+ * UI hidden for now (code and API stay in place). Flip to true to bring a feature back. `events`: the whole event banner
+ * (Rush Hour, Territory Wars, landmarks); `landmarks`: only the landmark cards; `names`: cube creator names and the profile button.
+ */
+export const FEATURES = { chat: false, events: false, landmarks: true, names: true } as const;
+
+/** Inside an active landmark event's radius every cube costs this times its normal price (half price). */
+export const LANDMARK_COST_MULTIPLIER = 0.5;
 
 /** Chat limits. */
 export const CHAT_MAX_LENGTH = 200;
@@ -47,5 +75,3 @@ export const PALETTE = [
   "#0083C7", "#0000EA", "#CF6EE4", "#820080",
 ] as const;
 
-/** Brush index of the eraser tool, one past the last color (client-only; never sent as a colorIndex). */
-export const ERASER_INDEX = PALETTE.length;
