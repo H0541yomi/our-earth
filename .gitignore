@@ -42,3 +42,6 @@ next-env.d.ts
 
 # local database
 /.data/
+
+# art bot registry (scripts/build-art.ts)
+scripts/.bots.json
