@@ -44,6 +44,7 @@ close(stepPosition(start, Math.PI / 2, { right: 0, forward: 1, up: 0 }, 1).east,
 close(stepPosition(start, 0, { right: 1, forward: 0, up: 0 }, 1).east, MOVE_SPEED_METERS_PER_SECOND, "strafe right");
 const diagonal = stepPosition(start, 0, { right: 1, forward: 1, up: 0 }, 1);
 close(Math.hypot(diagonal.east, diagonal.north), MOVE_SPEED_METERS_PER_SECOND, "diagonal speed");
+close(stepPosition(start, 0, { right: 0, forward: 0.5, up: 0 }, 1).north, MOVE_SPEED_METERS_PER_SECOND / 2, "half joystick tilt");
 let stepped = start;
 for (let frame = 0; frame < 60; frame++) stepped = stepPosition(stepped, 0.3, { right: 0, forward: 1, up: 0 }, 1 / 60);
 const single = stepPosition(start, 0.3, { right: 0, forward: 1, up: 0 }, 1);

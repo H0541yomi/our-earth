@@ -27,7 +27,7 @@ export type Ray = { origin: Vector; direction: Vector };
 export type Slot = { row: number; column: number; level: number };
 export type Box = { cube: Cube; min: Vector; max: Vector };
 export type Aim = { slot: Slot; cube: Cube | null; distance: number };
-/** Movement intent per axis, each -1, 0 or 1: right/left, forward/back, up/down. */
+/** Movement intent per axis, each -1..1: right/left, forward/back, up/down. Keys give -1, 0 or 1; a joystick tilt in between moves slower. */
 export type MoveInput = { right: number; forward: number; up: number };
 
 /** Returns a + b * factor. Used to walk along a direction. */
@@ -62,7 +62,7 @@ export function rayFromCamera(eye: Vector, yaw: number, pitch: number): Ray {
  * player flies through them; add a swept-box test against `Box[]` here if that ever matters.
  */
 export function stepPosition(position: Vector, yaw: number, input: MoveInput, dtSeconds: number): Vector {
-  const length = Math.hypot(input.right, input.forward) || 1;
+  const length = Math.max(1, Math.hypot(input.right, input.forward)); // diagonals are not faster; a partial tilt stays slow
   const forward = input.forward / length;
   const right = input.right / length;
   const distance = MOVE_SPEED_METERS_PER_SECOND * dtSeconds;

@@ -17,6 +17,7 @@ import type {
 } from "@/lib/types";
 import { GhostVisibilityMenu, Modal } from "./Hud";
 import Minimap from "./Minimap";
+import TouchControls, { isTouchDevice, TouchHelp, type TouchAction } from "./TouchControls";
 
 /** Where to enter the world. `up` (eye height, meters) and `pitch` (radians) are set when restoring a saved spot after a reload. */
 export type WorldStart = { latitude: number; longitude: number; heading: number; key: number; up?: number; pitch?: number };
@@ -91,7 +92,8 @@ function isTyping(): boolean {
  * ghost mode to build it for real), E to give someone's cube kudos (pays its builder if online), R to report.
  * The top-right ghost menu picks which ghost blocks show (none, private, public). Loads and polls nearby cubes and ghosts, shows a
  * minimap (click it to go back to the globe) and the player's coordinates. Esc frees the mouse so HUD elements can be clicked;
- * the ? button opens the controls help, which also opens by itself on the first visit.
+ * the ? button opens the controls help, which also opens by itself on the first visit. On touch devices TouchControls
+ * (joystick, drag to look, tap with a brush) replaces pointer lock, the mouse and the keys.
  */
 export default function WorldView(props: Props) {
   const { start, colorIndex, displayName, onExit } = props;
@@ -100,13 +102,23 @@ export default function WorldView(props: Props) {
   const sketchRef = useRef<P5 | null>(null);
   const worldRef = useRef(worldFor(start));
   const latest = useRef(props);
-  const [locked, setLocked] = useState(false);
+  // Touch devices have no pointer lock: the world counts as locked (playing) from the start.
+  const [touch] = useState(isTouchDevice);
+  const [locked, setLocked] = useState(touch);
   const [ghostMode, setGhostMode] = useState(false);
   const [ghostVisibility, setGhostVisibility] = useState<GhostVisibility>(savedGhostVisibility);
   const [hover, setHover] = useState<Cube | null>(null);
   const [coordinates, setCoordinates] = useState({ latitude: start.latitude, longitude: start.longitude });
   const [cost, setCost] = useState<number | null>(null);
   const [helpOpen, setHelpOpen] = useState(() => !localStorage.getItem(HELP_SEEN_KEY));
+  /** Runs a touch tap or button action; set by the world effect, where the place/delete/ghost/kudos functions live. */
+  const touchActionRef = useRef<(action: TouchAction) => void>(() => {});
+
+  /** Turns ghost mode on or off from the touch brush, the same state the G key toggles. */
+  const changeGhostMode = useCallback((on: boolean) => {
+    worldRef.current.ghostMode = on;
+    setGhostMode(on);
+  }, []);
 
   /** Switches which ghost blocks show, applies it to the sketch right away and remembers it. */
   const changeGhostVisibility = useCallback((visibility: GhostVisibility) => {
@@ -153,6 +165,8 @@ export default function WorldView(props: Props) {
     let lastStructureRefreshAt = 0;
 
     world.onHover = setHover;
+    const touchDevice = isTouchDevice();
+    if (touchDevice) world.locked = true;
 
     (async () => {
       const { default: P5Class } = await import("p5");
@@ -243,10 +257,12 @@ export default function WorldView(props: Props) {
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
     window.addEventListener("blur", onBlur);
-    window.addEventListener("mousemove", onMouseMove);
+    // Touch taps fire compatibility mouse events, which must not place cubes or jerk the view: touch has its own controls.
+    if (!touchDevice) window.addEventListener("mousemove", onMouseMove);
     document.addEventListener("pointerlockchange", onLockChange);
     const wrapperElement = wrapper.current;
-    window.addEventListener("mousedown", onMouseDown);
+    if (!touchDevice) window.addEventListener("mousedown", onMouseDown);
+    touchActionRef.current = (action) => void { place: placeCube, delete: removeAimed, ghost: placeGhost, kudos: likeAimedCube }[action]();
     wrapperElement?.addEventListener("contextmenu", onContextMenu);
     wrapperElement?.addEventListener("wheel", onWheel, { passive: false });
 
@@ -559,6 +575,7 @@ export default function WorldView(props: Props) {
   return (
     <div className="world" ref={wrapper} data-locked={locked}>
       <div ref={canvasHost} className="fill" />
+      {touch && <TouchControls worldRef={worldRef} ghostMode={ghostMode} onGhostMode={changeGhostMode} onAction={(action) => touchActionRef.current(action)} />}
       {locked && <div className="crosshair" aria-hidden="true" />}
       {locked && hover && (hover.id !== 0 || FEATURES.names) && (
         <div className="panel crosshair-tip">
@@ -581,7 +598,8 @@ export default function WorldView(props: Props) {
       </button>
       {helpOpen && (
         <Modal title="How to play" onClose={closeHelp}>
-          <dl className="controls">
+          {touch && <TouchHelp />}
+          <dl className="controls" hidden={touch}>
             <dt>W A S D</dt><dd>move</dd>
             <dt>Space / Shift</dt><dd>fly up / down</dd>
             <dt>Ctrl</dt><dd>fly faster</dd>
