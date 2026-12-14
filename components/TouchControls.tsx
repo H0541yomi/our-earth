@@ -37,16 +37,19 @@ export function isTouchDevice(): boolean {
  * Mobile controls for the first-person world, in the style of mobile Minecraft: a left joystick moves relative to the view,
  * dragging anywhere else looks around, and a tap acts on the crosshair block with the chosen brush (place, delete or ghost).
  * The joystick flies along the view, so looking up or down and pushing forward climbs or dives. The brush icons render
- * into the palette's brush slot; a full push (75%+ of the stick radius) sprints, and the right-side button gives kudos. The Ghost brush is the same state as the G key.
+ * into the palette's brush slot; a full push (75%+ of the stick radius) sprints, and the right-side thumbs-up (shown only while aiming at a real cube) gives kudos. The Ghost brush is the same state as the G key.
  */
 export default function TouchControls({
   worldRef,
   ghostMode,
+  aimingAtCube,
   onGhostMode,
   onAction,
 }: {
   worldRef: RefObject<World>;
   ghostMode: boolean;
+  /** True while the crosshair is on a real (placed) cube, the only time kudos can be given. */
+  aimingAtCube: boolean;
   onGhostMode: (on: boolean) => void;
   onAction: (action: TouchAction) => void;
 }) {
@@ -149,11 +152,13 @@ export default function TouchControls({
           brushSlot,
         )}
       <div className="touch-pad">
-        <button className="panel-button touch-button" onClick={() => onAction("kudos")} aria-label="Give kudos to the aimed cube">
-          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M7 10v12M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z" />
-          </svg>
-        </button>
+        {aimingAtCube && (
+          <button className="panel-button touch-button" onClick={() => onAction("kudos")} aria-label="Give kudos to the aimed cube">
+            <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M7 10v12M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z" />
+            </svg>
+          </button>
+        )}
       </div>
     </>
   );

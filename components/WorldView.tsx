@@ -575,7 +575,7 @@ export default function WorldView(props: Props) {
   return (
     <div className="world" ref={wrapper} data-locked={locked}>
       <div ref={canvasHost} className="fill" />
-      {touch && <TouchControls worldRef={worldRef} ghostMode={ghostMode} onGhostMode={changeGhostMode} onAction={(action) => touchActionRef.current(action)} />}
+      {touch && <TouchControls worldRef={worldRef} ghostMode={ghostMode} aimingAtCube={hover !== null && hover.id > 0} onGhostMode={changeGhostMode} onAction={(action) => touchActionRef.current(action)} />}
       {locked && <div className="crosshair" aria-hidden="true" />}
       {locked && hover && (hover.id !== 0 || FEATURES.names) && (
         <div className="panel crosshair-tip">
