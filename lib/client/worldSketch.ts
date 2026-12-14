@@ -53,7 +53,7 @@ export type World = {
   keys: Set<string>;
   /** Touch joystick tilt, each -1..1 (right, forward); zero when no thumb is on it. */
   stick: { right: number; forward: number };
-  /** Touch sprint toggle: moves SPRINT_MULTIPLIER times faster, like holding Ctrl. */
+  /** Set while the touch joystick is pushed near its edge: moves SPRINT_MULTIPLIER times faster, like holding Ctrl. */
   sprint: boolean;
   /** Touch Delete brush: a tap deletes, so only the red outline of the aimed cube is drawn, not the placement preview. */
   deleteBrush: boolean;

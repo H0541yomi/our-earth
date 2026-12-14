@@ -11,6 +11,8 @@ type Brush = "place" | "delete" | "ghost";
 
 /** Dragging a thumb turns the view this many radians per pixel: faster than the mouse, since a phone screen is small. */
 const TOUCH_LOOK_RADIANS_PER_PIXEL = LOOK_RADIANS_PER_PIXEL * 2;
+/** Tilting the joystick at least this far (fraction of its radius) sprints. */
+const SPRINT_TILT = 0.75;
 /** A touch shorter than this and moving less than TAP_PIXELS counts as a tap on the crosshair block. */
 const TAP_MILLISECONDS = 300;
 const TAP_PIXELS = 10;
@@ -35,7 +37,7 @@ export function isTouchDevice(): boolean {
  * Mobile controls for the first-person world, in the style of mobile Minecraft: a left joystick moves relative to the view,
  * dragging anywhere else looks around, and a tap acts on the crosshair block with the chosen brush (place, delete or ghost).
  * The joystick flies along the view, so looking up or down and pushing forward climbs or dives. The brush icons render
- * into the palette's brush slot; right-side buttons toggle sprint and give kudos. The Ghost brush is the same state as the G key.
+ * into the palette's brush slot; a full push (75%+ of the stick radius) sprints, and the right-side button gives kudos. The Ghost brush is the same state as the G key.
  */
 export default function TouchControls({
   worldRef,
@@ -49,7 +51,6 @@ export default function TouchControls({
   onAction: (action: TouchAction) => void;
 }) {
   const [brush, setBrush] = useState<"place" | "delete">("place");
-  const [sprint, setSprint] = useState(false);
   const knob = useRef<HTMLDivElement>(null);
   const looks = useRef(new Map<number, { x: number; y: number; startX: number; startY: number; startTime: number }>());
   const activeBrush: Brush = ghostMode ? "ghost" : brush;
@@ -97,12 +98,14 @@ export default function TouchControls({
     right *= scale;
     down *= scale;
     worldRef.current.stick = { right: right / radius, forward: -down / radius };
+    worldRef.current.sprint = Math.hypot(right, down) >= SPRINT_TILT * radius;
     if (knob.current) knob.current.style.transform = `translate(${right}px, ${down}px)`;
   }
 
   /** Recenters the joystick and stops moving when the finger lifts. */
   function stickEnd() {
     worldRef.current.stick = { right: 0, forward: 0 };
+    worldRef.current.sprint = false;
     if (knob.current) knob.current.style.transform = "";
   }
 
@@ -112,12 +115,6 @@ export default function TouchControls({
     if (value === "ghost") return;
     setBrush(value);
     worldRef.current.deleteBrush = value === "delete"; // kept through Ghost, which the sketch checks first
-  }
-
-  /** Turns sprint on or off for the joystick. */
-  function toggleSprint() {
-    worldRef.current.sprint = !sprint;
-    setSprint(!sprint);
   }
 
   return (
@@ -157,11 +154,6 @@ export default function TouchControls({
             <path d="M7 10v12M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z" />
           </svg>
         </button>
-        <button className={`panel-button touch-button${sprint ? " on" : ""}`} aria-pressed={sprint} onClick={toggleSprint} aria-label="Sprint">
-          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="currentColor">
-            <path d="M13 19V5l9 7zM2 19V5l9 7z" />
-          </svg>
-        </button>
       </div>
     </>
   );
@@ -171,11 +163,10 @@ export default function TouchControls({
 export function TouchHelp() {
   return (
     <dl className="controls">
-      <dt>Left stick</dt><dd>move where you look: look up or down to fly up or down</dd>
+      <dt>Left stick</dt><dd>move where you look: look up or down to fly up or down; push it all the way to sprint</dd>
       <dt>Drag the screen</dt><dd>look around</dd>
       <dt>Tap</dt><dd>use the brush on the block under the crosshair</dd>
       <dt>Brush icons</dt><dd>left of the colors: build a cube, delete a cube or your ghost block, or place a free ghost block</dd>
-      <dt>⏩</dt><dd>sprint: fly faster (tap again to stop)</dd>
       <dt>👍</dt><dd>give the aimed cube kudos</dd>
       <dt>Colors</dt><dd>swipe the color bar, tap a color</dd>
     </dl>
