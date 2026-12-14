@@ -627,6 +627,7 @@ export function createWorldSketch(world: World, container: HTMLElement) {
       p.pop();
 
       if (world.geometry) {
+        p.stroke(EDGE_COLOR[0], EDGE_COLOR[1], EDGE_COLOR[2]); // model() skips a geometry's edges while noStroke (set by the ground) is on
         p.strokeWeight(1.5);
         p.model(world.geometry);
       }
