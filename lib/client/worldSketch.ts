@@ -82,7 +82,6 @@ export type World = {
   /** Visible ghosts with their boxes, drawn one by one each frame so each can fade on its own. */
   ghostBoxes: { box: Box; ghost: GhostBlock }[];
   occupied: Set<string>;
-  geometry: P5.Geometry | null;
   /** Local-meter position of one grid line crossing, so the drawn grid lines sit on cell edges. */
   gridAnchor: { east: number; north: number };
 };
@@ -114,7 +113,6 @@ export function createWorld(origin: LatLng, headingDegrees: number, ghostVisibil
     aimIndex: new Map(),
     ghostBoxes: [],
     occupied: new Set(),
-    geometry: null,
     gridAnchor: { east: 0, north: 0 },
   };
 }
@@ -144,6 +142,16 @@ const GHOST_FADE_SECONDS = 5;
 const GHOST_EDGE_METERS = 0.06;
 /** Ghost meshes are built per cube of this many slots a side, so placing one ghost rebuilds at most this³ ghosts, not all. */
 const GHOST_CHUNK_CELLS = 4;
+/**
+ * Real cube meshes are built per cube of this many slots a side, so a placement (or a poll that brings new cubes) rebuilds
+ * only the chunks it touched: rebuilding one mesh of ~4k cubes froze the game for ~400 ms every time a block landed.
+ */
+const CUBE_CHUNK_CELLS = 8;
+
+/** Returns the chunk key of a slot for chunks `size` slots a side. */
+function chunkKeyOf(slot: { row: number; column: number; level: number }, size: number): string {
+  return `${Math.floor(slot.row / size)},${Math.floor(slot.column / size)},${Math.floor(slot.level / size)}`;
+}
 const GHOST_LIFETIME_MILLISECONDS = GHOST_LIFETIME_SECONDS * 1000;
 
 /** Returns a color index's red, green and blue channels (0-255). */
@@ -307,6 +315,9 @@ export function createWorldSketch(world: World, container: HTMLElement) {
     /** Each ghost's box, kept between rebuilds (boxes depend only on the ghost's slot and the origin) so a placement does not recompute 10k. */
     let ghostBoxCache = new WeakMap<GhostBlock, Box>();
     let ghostBoxCacheOrigin = world.origin;
+    /** Real cube meshes per CUBE_CHUNK_CELLS³ chunk; `signature` lists the chunk's cubes so only changed chunks are rebuilt. */
+    let cubeChunks = new Map<string, { signature: string; geometry: P5.Geometry }>();
+    let cubeChunksOrigin = world.origin;
 
     /** Builds the sky dome once: horizon color at and below the horizon, fading to the zenith color overhead. */
     function buildSky() {
@@ -362,14 +373,36 @@ export function createWorldSketch(world: World, container: HTMLElement) {
       });
     }
 
-    /** Builds the single batched p5.Geometry holding every loaded cube (palette fill + dark edges). */
+    /** Updates the batched cube meshes (palette fill + dark edges), one per chunk, rebuilding only chunks whose cubes changed. */
     function rebuildCubes() {
-      if (world.geometry) p.freeGeometry(world.geometry);
-      world.geometry = null;
-      if (world.boxes.length === 0) return;
-      world.geometry = p.buildGeometry(() => {
+      if (cubeChunksOrigin !== world.origin) {
+        // Boxes are relative to the origin, so a recenter moves every cube.
+        for (const chunk of cubeChunks.values()) p.freeGeometry(chunk.geometry);
+        cubeChunks = new Map();
+        cubeChunksOrigin = world.origin;
+      }
+      const groups = new Map<string, Box[]>();
+      for (const box of world.boxes) {
+        const chunkKey = chunkKeyOf(box.cube, CUBE_CHUNK_CELLS);
+        const group = groups.get(chunkKey);
+        if (group) group.push(box);
+        else groups.set(chunkKey, [box]);
+      }
+      const nextChunks: typeof cubeChunks = new Map();
+      for (const [chunkKey, boxes] of groups) {
+        const signature = boxes.map(({ cube }) => `${cellKey(cube.row, cube.column, cube.level)}/${cube.colorIndex}`).join(" "); // not ids: an optimistic cube keeps its mesh
+        const known = cubeChunks.get(chunkKey);
+        nextChunks.set(chunkKey, known?.signature === signature ? known : { signature, geometry: buildCubeMesh(boxes) });
+      }
+      for (const [chunkKey, chunk] of cubeChunks) if (nextChunks.get(chunkKey) !== chunk) p.freeGeometry(chunk.geometry);
+      cubeChunks = nextChunks;
+    }
+
+    /** Builds one mesh of solid cubes in their palette colors with dark edges. */
+    function buildCubeMesh(boxes: Box[]): P5.Geometry {
+      return p.buildGeometry(() => {
         p.stroke(EDGE_COLOR[0], EDGE_COLOR[1], EDGE_COLOR[2]);
-        for (const { cube, min, max } of world.boxes) {
+        for (const { cube, min, max } of boxes) {
           const [x, y, z] = toRenderSpace({
             east: (min.east + max.east) / 2,
             north: (min.north + max.north) / 2,
@@ -427,7 +460,7 @@ export function createWorldSketch(world: World, container: HTMLElement) {
           batchedUntil = Math.min(batchedUntil, start);
         }
         const { row, column, level } = entry.ghost.cube;
-        const chunkKey = [row, column, level].map((cell) => Math.floor(cell / GHOST_CHUNK_CELLS)).join(",");
+        const chunkKey = chunkKeyOf({ row, column, level }, GHOST_CHUNK_CELLS);
         const group = groups.get(chunkKey);
         if (group) group.push(entry);
         else groups.set(chunkKey, [entry]);
@@ -635,11 +668,9 @@ export function createWorldSketch(world: World, container: HTMLElement) {
       p.model(gridGeometry);
       p.pop();
 
-      if (world.geometry) {
-        p.stroke(EDGE_COLOR[0], EDGE_COLOR[1], EDGE_COLOR[2]); // model() skips a geometry's edges while noStroke (set by the ground) is on
-        p.strokeWeight(1.5);
-        p.model(world.geometry);
-      }
+      p.stroke(EDGE_COLOR[0], EDGE_COLOR[1], EDGE_COLOR[2]); // model() skips a geometry's edges while noStroke (set by the ground) is on
+      p.strokeWeight(1.5);
+      for (const chunk of cubeChunks.values()) p.model(chunk.geometry);
 
       drawGhosts(now);
 
