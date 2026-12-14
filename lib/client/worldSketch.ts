@@ -43,10 +43,14 @@ export type World = {
   cubes: Map<number, Cube>;
   /** Set to true whenever cubes or origin change; the sketch then rebuilds its derived data. */
   dirty: boolean;
-  /** True while the pointer is locked: only then does the sketch move the player. */
+  /** True while playing (pointer locked, or always on touch devices): only then does the sketch move the player. */
   locked: boolean;
   /** KeyboardEvent.code values currently held down. */
   keys: Set<string>;
+  /** Touch joystick tilt, each -1..1 (right, forward); zero when no thumb is on it. */
+  stick: { right: number; forward: number };
+  /** Touch sprint toggle: moves SPRINT_MULTIPLIER times faster, like holding Ctrl. */
+  sprint: boolean;
   colorIndex: number;
   /** False when the balance is known to be below the local cube price: the placement preview turns gray. */
   canAfford: boolean;
@@ -88,6 +92,8 @@ export function createWorld(origin: LatLng, headingDegrees: number, ghostVisibil
     dirty: true,
     locked: false,
     keys: new Set(),
+    stick: { right: 0, forward: 0 },
+    sprint: false,
     colorIndex: 5,
     canAfford: true,
     ghostMode: false,
@@ -503,19 +509,19 @@ export function createWorldSketch(world: World, container: HTMLElement) {
       }
     }
 
-    /** Applies held keys to the player for this frame, scaled by frame time. Does nothing unless the pointer is locked. */
+    /** Applies held keys and the touch joystick to the player for this frame, scaled by frame time. Does nothing unless the world is locked (playing). */
     function movePlayer() {
       if (!world.locked) return;
       const held = (code: string) => (world.keys.has(code) ? 1 : 0);
-      const sprinting = world.keys.has("ControlLeft") || world.keys.has("ControlRight");
+      const sprinting = world.sprint || world.keys.has("ControlLeft") || world.keys.has("ControlRight");
       // Cap the frame time so a stalled tab does not teleport the player; Ctrl sprints by scaling time.
       const dtSeconds = Math.min(p.deltaTime / 1000, 0.1) * (sprinting ? SPRINT_MULTIPLIER : 1);
       world.position = stepPosition(
         world.position,
         world.yaw,
         {
-          right: held("KeyD") - held("KeyA"),
-          forward: held("KeyW") - held("KeyS"),
+          right: held("KeyD") - held("KeyA") + world.stick.right,
+          forward: held("KeyW") - held("KeyS") + world.stick.forward,
           up: held("Space") - held("ShiftLeft") - held("ShiftRight"),
         },
         dtSeconds,

@@ -153,7 +153,8 @@ export function GhostVisibilityMenu({ value, onChange }: { value: GhostVisibilit
   const current = GHOST_VISIBILITY_OPTIONS.find((option) => option.value === value)!;
   return (
     <div className="ghost-menu" data-hud>
-      <button className="panel-button icon-button" aria-label={`Ghost blocks: ${current.label}`} title={`Ghost blocks: ${current.label}`}>
+      {/* Focus on tap opens the options on touch screens (iOS does not focus tapped buttons, and there is no hover). */}
+      <button className="panel-button icon-button" aria-label={`Ghost blocks: ${current.label}`} title={`Ghost blocks: ${current.label}`} onClick={(event) => event.currentTarget.focus()}>
         <GhostIcon visibility={value} />
       </button>
       <div className="ghost-menu-options">
