@@ -147,7 +147,7 @@ export function slotFromBoxFace(origin: LatLng, cube: Slot, normal: Vector): Slo
  * Works out what the crosshair ray points at within reach: the slot next to the nearest hit cube
  * (its hit face allows stacking and side placement), else the ground slot at level 0. Returns null
  * when nothing is in reach (sky, or too far).
- * ponytail: linear scan over every loaded box per frame (at most ~5000); add a spatial index if it shows up in profiles.
+ * Pass `boxesInReach(index, eye)` rather than every loaded box: a full scan of 15k boxes cost ~1 ms a frame.
  */
 export function aimAt(origin: LatLng, ray: Ray, boxes: Box[]): Aim | null {
   let nearest: { cube: Cube; distance: number; normal: Vector } | null = null;
@@ -165,6 +165,38 @@ export function aimAt(origin: LatLng, ray: Ray, boxes: Box[]): Aim | null {
     return { slot: slotFromGroundPoint(origin, ground.point), cube: null, distance: ground.distance };
   }
   return null;
+}
+
+/** Boxes are bucketed into square columns this wide (meters), so aiming only tests the buckets around the eye. */
+const AIM_BUCKET_METERS = 8;
+/** Boxes bucketed by "east,north" column; see indexBoxes. */
+export type BoxIndex = Map<string, Box[]>;
+
+/** Groups boxes into AIM_BUCKET_METERS columns by their center, so boxesInReach can skip everything far from the eye. */
+export function indexBoxes(boxes: Box[]): BoxIndex {
+  const index: BoxIndex = new Map();
+  for (const box of boxes) {
+    const key = `${Math.floor((box.min.east + box.max.east) / 2 / AIM_BUCKET_METERS)},${Math.floor((box.min.north + box.max.north) / 2 / AIM_BUCKET_METERS)}`;
+    const bucket = index.get(key);
+    if (bucket) bucket.push(box);
+    else index.set(key, [box]);
+  }
+  return index;
+}
+
+/** Returns the indexed boxes whose bucket lies within REACH_METERS (plus a cube) of the eye horizontally; the rest cannot be aimed at. */
+export function boxesInReach(index: BoxIndex, eye: Vector): Box[] {
+  const span = Math.ceil((REACH_METERS + CUBE_SIDE_METERS) / AIM_BUCKET_METERS);
+  const eastBucket = Math.floor(eye.east / AIM_BUCKET_METERS);
+  const northBucket = Math.floor(eye.north / AIM_BUCKET_METERS);
+  const found: Box[] = [];
+  for (let east = eastBucket - span; east <= eastBucket + span; east += 1) {
+    for (let north = northBucket - span; north <= northBucket + span; north += 1) {
+      const bucket = index.get(`${east},${north}`);
+      if (bucket) for (const box of bucket) found.push(box);
+    }
+  }
+  return found;
 }
 
 /** Converts local ENU meters to p5 WEBGL space (x east, y down, z toward the viewer): facing north, east is on the right. */

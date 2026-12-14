@@ -3,8 +3,14 @@
 /** Side length of every cube, in meters. Prototype knob; not expected to change in production. */
 export const CUBE_SIDE_METERS = 2;
 
-/** Credits a cube costs in an ordinary spot, before the location and activity multipliers (see lib/server/pricing.ts). */
+/**
+ * Credits per "base cube" before the location and activity multipliers (see lib/server/pricing.ts). It also sets the earn
+ * rate (BASE_PLACE_COST per SECONDS_PER_BASE_COST), so prices are scaled separately by PLACE_COST_MULTIPLIER.
+ */
 export const BASE_PLACE_COST = 100;
+
+/** Every final cube price (placing and deleting) is multiplied by this: 0.5 halves them without slowing how fast credits are earned. */
+export const PLACE_COST_MULTIPLIER = 0.5;
 
 /**
  * Seconds it takes to earn BASE_PLACE_COST credits outside of events; credits accrue continuously. A Rush Hour's
@@ -12,7 +18,7 @@ export const BASE_PLACE_COST = 100;
  */
 export const SECONDS_PER_BASE_COST = 30;
 
-/** Most credits a player can bank: 30 minutes of earning (60 ordinary cubes, about 4 in Midtown Manhattan). New players start full. */
+/** Most credits a player can bank: 30 minutes of earning (120 ordinary cubes, about 9 in Midtown Manhattan). New players start full. */
 export const MAX_CREDITS = 6000;
 
 /** Deleting your most recently placed cube within this long refunds what you paid for it (an undo), instead of charging. */
@@ -40,7 +46,7 @@ export const ONLINE_SECONDS = 120;
  */
 export const GHOST_LIFETIME_SECONDS = 20 * 60;
 /** Most ghost blocks one player can have alive at once, so a spammer cannot flood everyone's public view. */
-export const MAX_LIVE_GHOSTS_PER_PLAYER = 8000;
+export const MAX_LIVE_GHOSTS_PER_PLAYER = 10_000;
 
 /** Highest stack level allowed; level 0 sits on the ground. */
 export const MAX_BUILD_HEIGHT_CUBES = 100;

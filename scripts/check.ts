@@ -67,6 +67,26 @@ async function main() {
   const place = (actor: Awaited<ReturnType<typeof newActor>>, latitude: number, longitude: number, level = 0) =>
     placeCube(actor, { latitude, longitude, level, colorIndex: 3 });
 
+  // weekly limited colors: 3 new vivid colors every Monday (UTC); old ones keep rendering but can no longer be placed
+  const { availableColorIndices, colorHex, isColorAvailable, weekEndsAt, weekNumber, weeklyColorIndices, weeklyColors } = await import("../lib/colors");
+  const monday = Date.UTC(2026, 11, 14);
+  const thisWeek = weeklyColorIndices(monday);
+  assert.deepEqual(weeklyColorIndices(monday - 1).map((index) => index + 3), thisWeek, "a new week moves on by three indices");
+  assert.equal(weekEndsAt(monday), monday + 7 * 86_400_000);
+  assert.equal(availableColorIndices(monday).length, 19);
+  assert.ok(isColorAvailable(thisWeek[2], monday) && !isColorAvailable(thisWeek[2], weekEndsAt(monday)) && !isColorAvailable(-1, monday));
+  for (let week = 0; week < 200; week += 1) {
+    const colors = weeklyColors(week);
+    assert.equal(new Set(colors).size, 3);
+    for (const color of colors) {
+      const [red, green, blue] = [1, 3, 5].map((start) => parseInt(color.slice(start, start + 2), 16));
+      const lightness = (Math.max(red, green, blue) + Math.min(red, green, blue)) / 510;
+      assert.ok(/^#[0-9A-F]{6}$/.test(color) && lightness > 0.4 && lightness < 0.67, `week ${week}: ${color} is not near black or white`);
+    }
+  }
+  assert.equal(colorHex(thisWeek[1]), weeklyColors(weekNumber(monday))[1], "an index always maps to that week's color");
+  assert.equal(colorHex(5), "#E50000");
+
   // pricing: Midtown Manhattan is far pricier than Banff; activity only ever raises the price.
   const timesSquare = baseCost(40.758, -73.9855);
   const banff = baseCost(51.178, -115.571);
@@ -233,6 +253,7 @@ async function main() {
   const farFromEverything = { latitude: 64.5, longitude: -40 }; // Greenland ice: no cubes, so no activity
   const priceAt = (northOffset: number) => placementCost(farFromEverything.latitude + northOffset, farFromEverything.longitude);
   const [insideBefore, outsideBefore] = [await priceAt(0), await priceAt(0.01)]; // 0.01° north is ~1.1 km away
+  assert.equal(insideBefore, Math.round(baseCost(farFromEverything.latitude, farFromEverything.longitude) / 2), "every price is halved");
   await query(
     "insert into events (type, title, starts_at, ends_at, rules) values ('landmark_of_the_week', 'Half price', now() - interval '1 minute', now() + interval '1 hour', $1::jsonb)",
     [JSON.stringify({ name: "Test", ...farFromEverything, heading: 0, radiusMeters: 250 })],
@@ -336,7 +357,7 @@ async function main() {
   structure.occupied.add(cellKey(2, 0, 0));
   const pastTheirs = ghostAt(5, true, 105); // only joined through another player's ghost at row 4
   const otherPlayers = ghostAt(4, false, 104);
-  const joined = refreshConnectedGhosts(structure, { row: 0, column: 0, level: 0 }, 50_000);
+  const joined = refreshConnectedGhosts(structure, [{ row: 0, column: 0, level: 0 }], 50_000);
   assert.deepEqual(joined.sort(), [101, 103]);
   assert.deepEqual([touching, pastRealCube, pastTheirs, otherPlayers].map((ghost) => ghost.placedAt), [50_000, 50_000, 0, 0]);
   // corners count: a ghost touching only at a corner restarts, and so does one chained on through another corner
@@ -349,7 +370,7 @@ async function main() {
   const corner = ghostIn(-1, 1, 1, 201);
   const chained = ghostIn(-2, 2, 2, 202);
   const gap = ghostIn(-2, 4, 2, 203); // two columns past the chain: not touching
-  assert.deepEqual(refreshConnectedGhosts(diagonal, { row: 0, column: 0, level: 0 }, 60_000).sort(), [201, 202]);
+  assert.deepEqual(refreshConnectedGhosts(diagonal, [{ row: 0, column: 0, level: 0 }], 60_000).sort(), [201, 202]);
   assert.deepEqual([corner, chained, gap].map((ghost) => ghost.placedAt), [60_000, 60_000, 0]);
 
   console.log("all checks passed");

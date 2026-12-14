@@ -4,7 +4,8 @@
  */
 import type P5 from "p5";
 import type { LngLatBounds, Map as MapLibreMap } from "maplibre-gl";
-import { CUBE_SIDE_METERS, PALETTE } from "../constants";
+import { colorHex } from "../colors";
+import { CUBE_SIDE_METERS } from "../constants";
 import { fromLocalMeters } from "../grid";
 import type { CellTop } from "../types";
 
@@ -50,7 +51,7 @@ export function drawCellTops(p: P5, map: MapLibreMap, tops: CellTop[]) {
     });
     const xs = corners.map((corner) => corner.x);
     const ys = corners.map((corner) => corner.y);
-    p.fill(PALETTE[top.colorIndex] ?? "#888888");
+    p.fill(colorHex(top.colorIndex));
     if (Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)) < MIN_TOP_PIXELS) {
       // Too small to read as a square from this zoom: a fixed-size dot keeps the build visible.
       const centerX = (Math.max(...xs) + Math.min(...xs)) / 2;

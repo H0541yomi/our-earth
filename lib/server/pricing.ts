@@ -3,9 +3,9 @@
  * nearby big cities (Midtown Manhattan ~1,290, Banff ~80), then multiplied by how busy the spot's ~1 km tile has been:
  * simple moving averages of blocks per day (last 7 days) and blocks per hour (last 6 hours). Capped at MAX_CREDITS so
  * a full bank can always buy one cube. Near today's landmark (or another running landmark event) the capped price is
- * multiplied by LANDMARK_COST_MULTIPLIER.
+ * multiplied by LANDMARK_COST_MULTIPLIER, and every price by PLACE_COST_MULTIPLIER.
  */
-import { BASE_PLACE_COST, LANDMARK_COST_MULTIPLIER, MAX_CREDITS } from "../constants";
+import { BASE_PLACE_COST, LANDMARK_COST_MULTIPLIER, MAX_CREDITS, PLACE_COST_MULTIPLIER } from "../constants";
 import type { LandmarkRules } from "../types";
 import { landmarkOfTheDay } from "./landmarks";
 import { query } from "../db";
@@ -89,9 +89,9 @@ async function landmarkMultiplier(latitude: number, longitude: number): Promise<
   return inside ? LANDMARK_COST_MULTIPLIER : 1;
 }
 
-/** Returns the whole-credit price of one cube at a point right now, never above MAX_CREDITS. */
+/** Returns the whole-credit price of one cube at a point right now (never above MAX_CREDITS, at least 1). */
 export async function placementCost(latitude: number, longitude: number): Promise<number> {
   const [{ blocksPerDay, blocksPerHour }, landmark] = await Promise.all([tileActivity(latitude, longitude), landmarkMultiplier(latitude, longitude)]);
   const price = Math.min(MAX_CREDITS, baseCost(latitude, longitude) * activityMultiplier(blocksPerDay, blocksPerHour));
-  return Math.round(price * landmark);
+  return Math.max(1, Math.round(price * landmark * PLACE_COST_MULTIPLIER));
 }

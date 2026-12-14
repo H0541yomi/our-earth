@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type P5 from "p5";
-import { CUBE_LOAD_RADIUS_METERS, CUBE_POLL_MILLISECONDS, PALETTE, MAX_BUILD_HEIGHT_CUBES, FEATURES, LIKES_PER_DAY, UNDO_SECONDS } from "@/lib/constants";
+import { availableColorIndices } from "@/lib/colors";
+import { CUBE_LOAD_RADIUS_METERS, CUBE_POLL_MILLISECONDS, MAX_BUILD_HEIGHT_CUBES, FEATURES, LIKES_PER_DAY, UNDO_SECONDS } from "@/lib/constants";
 import { cellCenter, cellKey, fromLocalMeters } from "@/lib/grid";
 import { ApiRequestError, creditsAt, getJson, messageForError, postJson, type HeldBank } from "@/lib/client/api";
 import { clampPitch, LOOK_RADIANS_PER_PIXEL, type Slot } from "@/lib/client/placement";
@@ -30,6 +31,11 @@ const REORIGIN_DISTANCE_METERS = 2000;
 /** The shown cube price is re-read after moving this far, or after this long (activity changes prices over time). */
 const COST_REFRESH_DISTANCE_METERS = 30;
 const COST_REFRESH_MILLISECONDS = 20_000;
+/**
+ * Restarting my ghosts in a structure I build onto walks the whole structure (~30 ms and up to 10k ids sent at 10k ghosts),
+ * so it runs at most this often; slots placed in between are walked together on the next run. Ghosts live 20 minutes.
+ */
+const STRUCTURE_REFRESH_MILLISECONDS = 30_000;
 /** localStorage key set once the player has closed the controls help, so it only opens by itself on the first visit. */
 const HELP_SEEN_KEY = "our-earth:help-seen";
 /** localStorage key for the player's ghost visibility choice. */
@@ -141,6 +147,10 @@ export default function WorldView(props: Props) {
     let costBusy = false;
     // My most recent placement (id and local time), so deleting it within UNDO_SECONDS skips the local "not enough credits" check.
     let lastPlaced: { id: number; at: number } | null = null;
+    // Slots I placed since the last structure refresh, its timer, and when it last ran (see STRUCTURE_REFRESH_MILLISECONDS).
+    let pendingRefreshSlots: Slot[] = [];
+    let structureRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastStructureRefreshAt = 0;
 
     world.onHover = setHover;
 
@@ -226,7 +236,9 @@ export default function WorldView(props: Props) {
       if (!ready) return;
       lastWheelStepAt = now;
       wheelPixels = 0;
-      latest.current.onColor((latest.current.colorIndex - Math.sign(pixels) + PALETTE.length) % PALETTE.length);
+      const colors = availableColorIndices(Date.now()); // the fixed palette, then this week's limited colors
+      const position = Math.max(0, colors.indexOf(latest.current.colorIndex));
+      latest.current.onColor(colors[(position - Math.sign(pixels) + colors.length) % colors.length]);
     };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
@@ -417,9 +429,22 @@ export default function WorldView(props: Props) {
       }
     }
 
-    /** Restarts my ghosts in the structure touching a block I just placed: locally now, and on the server (fire and forget). */
+    /**
+     * Queues a restart of my ghosts in the structure touching a block I just placed. Runs right away if the last run was
+     * STRUCTURE_REFRESH_MILLISECONDS ago, otherwise once that much time has passed, together with every slot queued meanwhile.
+     */
     function refreshStructure(slot: Slot) {
-      const ghostIds = refreshConnectedGhosts(world, slot, Date.now());
+      pendingRefreshSlots.push(slot);
+      if (structureRefreshTimer) return;
+      structureRefreshTimer = setTimeout(flushStructureRefresh, Math.max(0, lastStructureRefreshAt + STRUCTURE_REFRESH_MILLISECONDS - Date.now()));
+    }
+
+    /** Restarts my ghosts in every structure touching the queued slots: locally now, and on the server (fire and forget). */
+    function flushStructureRefresh() {
+      structureRefreshTimer = null;
+      lastStructureRefreshAt = Date.now();
+      const ghostIds = refreshConnectedGhosts(world, pendingRefreshSlots, Date.now());
+      pendingRefreshSlots = [];
       if (ghostIds.length === 0) return;
       const body: RefreshGhostsRequest = { ghostIds };
       void postJson("/api/ghosts/refresh", body).catch(() => {});
@@ -504,6 +529,7 @@ export default function WorldView(props: Props) {
       cancelled = true;
       clearInterval(pollTimer);
       clearInterval(housekeepingTimer);
+      if (structureRefreshTimer) clearTimeout(structureRefreshTimer);
       forgetWorld(); // leaving the world (not reloading, which skips cleanup): the next load opens on the globe
       resizeObserver.disconnect();
       window.removeEventListener("keydown", onKeyDown);

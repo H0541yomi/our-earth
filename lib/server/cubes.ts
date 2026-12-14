@@ -1,5 +1,6 @@
 /** Cubes: placing and deleting (grid snap, credit bank, and race safety), reading a map box, and stack tops for the map. */
-import { MAX_BUILD_HEIGHT_CUBES, PALETTE, UNDO_SECONDS } from "../constants";
+import { isColorAvailable } from "../colors";
+import { MAX_BUILD_HEIGHT_CUBES, UNDO_SECONDS } from "../constants";
 import { query } from "../db";
 import { cellCenter, cellFor, cellKey } from "../grid";
 import type { Actor } from "../session";
@@ -39,7 +40,7 @@ export function parsePlaceRequest(body: unknown) {
   const { latitude, longitude, level, colorIndex } = body;
   if (typeof latitude !== "number" || !Number.isFinite(latitude) || Math.abs(latitude) > 90) throw new ApiFailure(400, "invalid", "bad latitude");
   if (typeof longitude !== "number" || !Number.isFinite(longitude) || Math.abs(longitude) > 180) throw new ApiFailure(400, "invalid", "bad longitude");
-  if (!Number.isInteger(colorIndex) || (colorIndex as number) < 0 || (colorIndex as number) >= PALETTE.length) throw new ApiFailure(400, "invalid", "bad colorIndex");
+  if (!Number.isInteger(colorIndex) || !isColorAvailable(colorIndex as number, Date.now())) throw new ApiFailure(400, "invalid", "That color is not available anymore");
   if (!Number.isInteger(level) || (level as number) < 0) throw new ApiFailure(400, "invalid", "bad level");
   if ((level as number) >= MAX_BUILD_HEIGHT_CUBES) throw new ApiFailure(400, "too_high", "level too high");
   return { latitude, longitude, level: level as number, colorIndex: colorIndex as number };

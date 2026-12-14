@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { colorHex, weekEndsAt, weeklyColorIndices } from "@/lib/colors";
 import { CHAT_MAX_LENGTH, CHAT_POLL_MILLISECONDS, PALETTE } from "@/lib/constants";
 import { creditsAt, getJson, messageForError, postJson, type HeldBank } from "@/lib/client/api";
 import type { GhostVisibility } from "@/lib/client/worldSketch";
@@ -190,7 +191,8 @@ function CoinIcon() {
 }
 
 /**
- * Bottom-center 16-color palette with the credit balance ("4,230 / 6,000") and a coin icon on the left; the balance ticks up live.
+ * Bottom-center palette (the fixed 16 colors plus this week's 3 limited colors, labeled with the time left) with the credit
+ * balance ("4,230 / 6,000") and a coin icon on the left; the balance ticks up live.
  * Each time `shortOfCredits` changes, the balance number flashes red and shakes.
  */
 export function Palette({
@@ -206,6 +208,22 @@ export function Palette({
 }) {
   const now = useNow(200);
   const credits = bank ? Math.floor(creditsAt(bank, now)) : 0;
+  const weekly = weeklyColorIndices(now);
+  const isSelectable = colorIndex < PALETTE.length || weekly.includes(colorIndex);
+  // A limited color from a week that just ended can no longer be placed: fall back to red.
+  useEffect(() => {
+    if (!isSelectable) onColor(5);
+  }, [isSelectable, onColor]);
+  const swatch = (index: number, label: string, className = "") => (
+    <button
+      key={index}
+      className={`swatch${className}${index === colorIndex ? " selected" : ""}`}
+      style={{ background: colorHex(index) }}
+      onClick={() => onColor(index)}
+      aria-label={label}
+      aria-pressed={index === colorIndex}
+    />
+  );
   return (
     <div className="panel palette">
       <div
@@ -218,17 +236,13 @@ export function Palette({
           <strong key={shortOfCredits} className={shortOfCredits > 0 ? "short" : undefined}>{bank ? credits.toLocaleString() : "-"}</strong> / {bank ? bank.maxCredits.toLocaleString() : "-"}
         </span>
       </div>
-      <div className="swatches">
-        {PALETTE.map((color, index) => (
-          <button
-            key={color}
-            className={`swatch${index === colorIndex ? " selected" : ""}`}
-            style={{ background: color }}
-            onClick={() => onColor(index)}
-            aria-label={`Color ${index + 1}`}
-            aria-pressed={index === colorIndex}
-          />
-        ))}
+      <div className="swatches">{PALETTE.map((_, index) => swatch(index, `Color ${index + 1}`))}</div>
+      <div className="limited-colors" title="Limited-time colors: three new ones every Monday (UTC). Blocks keep their color after the week ends.">
+        <span className="limited-label">
+          Limited time
+          <span className="muted">{formatCountdown(weekEndsAt(now) - now)} left</span>
+        </span>
+        <div className="limited-swatches">{weekly.map((index, slot) => swatch(index, `Limited color ${slot + 1}`, " limited"))}</div>
       </div>
     </div>
   );

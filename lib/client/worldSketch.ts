@@ -4,18 +4,22 @@
  * every frame, so the React component only mutates data and never touches p5 drawing.
  */
 import type P5 from "p5";
-import { CUBE_SIDE_METERS, GHOST_LIFETIME_SECONDS, MAX_BUILD_HEIGHT_CUBES, PALETTE } from "../constants";
+import { colorHex } from "../colors";
+import { CUBE_SIDE_METERS, GHOST_LIFETIME_SECONDS, MAX_BUILD_HEIGHT_CUBES } from "../constants";
 import { cellCenter, cellFor, cellKey, toLocalMeters, type LatLng } from "../grid";
 import type { Cube, Ghost } from "../types";
 import {
   aimAt,
+  boxesInReach,
   boxForCube,
   EYE_HEIGHT_METERS,
   rayFromCamera,
   slotCenter,
   stepPosition,
   toRenderSpace,
+  indexBoxes,
   type Box,
+  type BoxIndex,
   type Slot,
   type Vector,
   SPRINT_MULTIPLIER,
@@ -67,8 +71,8 @@ export type World = {
   onHover: (cube: Cube | null) => void;
   /** Derived from cubes + origin when dirty. */
   boxes: Box[];
-  /** Real boxes plus visible ghost boxes: what the crosshair ray tests against. */
-  aimBoxes: Box[];
+  /** Real boxes plus visible ghost boxes, bucketed by area: what the crosshair ray tests against. */
+  aimIndex: BoxIndex;
   /** Visible ghosts with their boxes, drawn one by one each frame so each can fade on its own. */
   ghostBoxes: { box: Box; ghost: GhostBlock }[];
   occupied: Set<string>;
@@ -98,7 +102,7 @@ export function createWorld(origin: LatLng, headingDegrees: number, ghostVisibil
     hoverKey: null,
     onHover: () => {},
     boxes: [],
-    aimBoxes: [],
+    aimIndex: new Map(),
     ghostBoxes: [],
     occupied: new Set(),
     geometry: null,
@@ -133,9 +137,9 @@ const GHOST_EDGE_METERS = 0.06;
 const GHOST_CHUNK_CELLS = 4;
 const GHOST_LIFETIME_MILLISECONDS = GHOST_LIFETIME_SECONDS * 1000;
 
-/** Returns a palette color's red, green and blue channels (0-255). */
+/** Returns a color index's red, green and blue channels (0-255). */
 function paletteRgb(colorIndex: number): [number, number, number] {
-  const hex = PALETTE[colorIndex] ?? "#888888";
+  const hex = colorHex(colorIndex);
   return [1, 3, 5].map((start) => parseInt(hex.slice(start, start + 2), 16)) as [number, number, number];
 }
 
@@ -156,13 +160,14 @@ const NEIGHBOR_STEPS = [-1, 0, 1].flatMap((rowStep) =>
 ).filter((step) => step.some((part) => part !== 0));
 
 /**
- * Restarts the lifetime of my ghosts in the structure a block I just placed at `slot` belongs to: everything connected
- * to it through my own ghosts and real cubes. Other players' ghosts neither restart nor link pieces together.
- * Returns the server ids of the restarted ghosts so the server can restart them too.
+ * Restarts the lifetime of my ghosts in the structures blocks I placed at `slots` belong to: everything connected
+ * to them through my own ghosts and real cubes. Other players' ghosts neither restart nor link pieces together.
+ * Returns the server ids of the restarted ghosts so the server can restart them too. One call walks each structure once,
+ * however many of the slots are in it (a 10k-ghost walk takes ~30 ms, so callers batch slots instead of walking per click).
  */
-export function refreshConnectedGhosts(world: World, slot: Slot, now: number): number[] {
-  const seen = new Set([cellKey(slot.row, slot.column, slot.level)]);
-  const pending: Slot[] = [slot];
+export function refreshConnectedGhosts(world: World, slots: Slot[], now: number): number[] {
+  const seen = new Set(slots.map((slot) => cellKey(slot.row, slot.column, slot.level)));
+  const pending: Slot[] = [...slots];
   const serverIds: number[] = [];
   for (let current = pending.pop(); current; current = pending.pop()) {
     for (const [rowStep, columnStep, levelStep] of NEIGHBOR_STEPS) {
@@ -290,6 +295,9 @@ export function createWorldSketch(world: World, container: HTMLElement) {
     let batchedGhosts = new Set<GhostBlock>();
     /** Date.now() at which the first batched ghost starts to fade, so the meshes must be rebuilt without it. */
     let batchedUntil = Infinity;
+    /** Each ghost's box, kept between rebuilds (boxes depend only on the ghost's slot and the origin) so a placement does not recompute 10k. */
+    let ghostBoxCache = new WeakMap<GhostBlock, Box>();
+    let ghostBoxCacheOrigin = world.origin;
 
     /** Builds the sky dome once: horizon color at and below the horizon, fading to the zenith color overhead. */
     function buildSky() {
@@ -360,7 +368,7 @@ export function createWorldSketch(world: World, container: HTMLElement) {
           });
           p.push();
           p.translate(x, y, z);
-          p.fill(PALETTE[cube.colorIndex] ?? "#888888");
+          p.fill(colorHex(cube.colorIndex));
           p.box(CUBE_SIDE_METERS);
           p.pop();
         }
@@ -369,10 +377,21 @@ export function createWorldSketch(world: World, container: HTMLElement) {
 
     /** Rebuilds the visible ghost boxes and the combined aim boxes (real cubes plus the ghosts the visibility setting shows). */
     function rebuildGhosts() {
-      world.ghostBoxes = [...world.ghosts.values()]
-        .filter((ghost) => isGhostVisible(world.ghostVisibility, ghost))
-        .map((ghost) => ({ box: boxForCube(world.origin, ghost.cube), ghost }));
-      world.aimBoxes = world.boxes.concat(world.ghostBoxes.map(({ box }) => box));
+      if (ghostBoxCacheOrigin !== world.origin) {
+        ghostBoxCache = new WeakMap();
+        ghostBoxCacheOrigin = world.origin;
+      }
+      world.ghostBoxes = [];
+      for (const ghost of world.ghosts.values()) {
+        if (!isGhostVisible(world.ghostVisibility, ghost)) continue;
+        let box = ghostBoxCache.get(ghost);
+        if (!box) {
+          box = boxForCube(world.origin, ghost.cube);
+          ghostBoxCache.set(ghost, box);
+        }
+        world.ghostBoxes.push({ box, ghost });
+      }
+      world.aimIndex = indexBoxes(world.boxes.concat(world.ghostBoxes.map(({ box }) => box)));
       rebuildGhostMeshes(Date.now());
     }
 
@@ -455,7 +474,7 @@ export function createWorldSketch(world: World, container: HTMLElement) {
       return p.buildGeometry(() => {
         p.noStroke();
         for (const { box, ghost } of entries) {
-          p.fill(PALETTE[ghost.cube.colorIndex] ?? "#888888");
+          p.fill(colorHex(ghost.cube.colorIndex));
           const center = boxCenter(box);
           // For each axis, four bars run along it at the (±half, ±half) corners of the other two axes.
           for (let axis = 0; axis < 3; axis += 1) {
@@ -524,7 +543,7 @@ export function createWorldSketch(world: World, container: HTMLElement) {
 
     /** Aims the crosshair ray, stores the target on the world and reports hover changes. */
     function updateTarget() {
-      const aim = aimAt(world.origin, rayFromCamera(world.position, world.yaw, world.pitch), world.aimBoxes);
+      const aim = aimAt(world.origin, rayFromCamera(world.position, world.yaw, world.pitch), boxesInReach(world.aimIndex, world.position));
       // Outside ghost mode a ghost is a blueprint: aim at its own slot (ghosts do not make a slot invalid) to build it.
       const ghost = aim?.cube?.id === 0 && !world.ghostMode ? aim.cube : null;
       const slot = ghost ? { row: ghost.row, column: ghost.column, level: ghost.level } : aim?.slot;
@@ -558,7 +577,7 @@ export function createWorldSketch(world: World, container: HTMLElement) {
         rebuildDerived(world);
         rebuildCubes();
         world.dirty = false;
-        world.ghostsDirty = true; // aimBoxes embed the real boxes
+        world.ghostsDirty = true; // aimIndex holds the real boxes too
       }
       const now = Date.now();
       expireGhosts(world, now);
@@ -636,7 +655,7 @@ export function createWorldSketch(world: World, container: HTMLElement) {
         p.push();
         p.translate(x, y, z);
         if (ready) {
-          p.fill(`${PALETTE[world.colorIndex] ?? "#E50000"}70`);
+          p.fill(`${colorHex(world.colorIndex)}70`);
           if (world.ghostMode) p.stroke(GHOST_EDGE_COLOR[0], GHOST_EDGE_COLOR[1], GHOST_EDGE_COLOR[2]);
           else p.stroke(255, 255, 255);
         } else {

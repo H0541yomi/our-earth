@@ -10,8 +10,8 @@ import type { Ghost, GhostResponse } from "../types";
 import { parsePlaceRequest } from "./cubes";
 import { ApiFailure, isRecord } from "./http";
 
-/** Above MAX_LIVE_GHOSTS_PER_PLAYER, so one player's full structure always fits. */
-const MAX_GHOSTS_PER_RESPONSE = 10_000;
+/** Twice MAX_LIVE_GHOSTS_PER_PLAYER, so one player's full structure always fits with room for others'. */
+const MAX_GHOSTS_PER_RESPONSE = 2 * MAX_LIVE_GHOSTS_PER_PLAYER;
 /** Ghost rows older than this are deleted on the next insert; only the last GHOST_LIFETIME_SECONDS are ever read. */
 const SWEEP_AFTER_SECONDS = GHOST_LIFETIME_SECONDS + 60;
 
