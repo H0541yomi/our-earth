@@ -199,8 +199,8 @@ main[data-mode="world"] .profile-button { right: 100px; }
   .ghost-menu { z-index: 31; } /* its open options cover the event cards under it */
   .ghost-menu-list { min-width: min(250px, calc(100vw - 24px)); }
   .minimap { top: calc(12px + env(safe-area-inset-top)); left: calc(12px + env(safe-area-inset-left)); width: 96px; height: 96px; }
-  /* coordinates sit above the joystick; event cards go under the top buttons (globe) or the minimap (world) */
-  .world-coordinates { left: calc(12px + env(safe-area-inset-left)); right: auto; bottom: calc(var(--touch-bottom) + 140px); font-size: 11px; }
+  /* no coordinates panel on touch (no room); event cards go under the top buttons (globe) or the minimap (world) */
+  .world-coordinates { display: none; }
   .banner { top: calc(64px + env(safe-area-inset-top)); width: max-content; max-width: calc(100vw - 24px); }
   main[data-mode="world"] .banner { top: calc(116px + env(safe-area-inset-top)); }
   .ghost-badge, .crosshair-tip .muted { display: none; }
