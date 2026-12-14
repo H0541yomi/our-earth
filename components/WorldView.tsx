@@ -614,6 +614,18 @@ export default function WorldView(props: Props) {
           <button className="panel-button" onClick={closeHelp}>Got it</button>
         </Modal>
       )}
+      {/* Building is landscape-only on touch: in portrait, CSS shows this over the whole world (globals.css). */}
+      {touch && (
+        <div className="rotate-notice">
+          <svg viewBox="0 0 24 24" width="48" height="48" aria-hidden="true">
+            <rect x="7" y="3" width="10" height="18" rx="2" fill="none" stroke="currentColor" strokeWidth="1.5" />
+            <path d="M3 14a9 9 0 0 0 6 7M21 10a9 9 0 0 0-6-7" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+          </svg>
+          <strong>Rotate your phone</strong>
+          <span className="muted">Building works in landscape.</span>
+          <button className="panel-button" onClick={backToGlobe}>Back to globe</button>
+        </div>
+      )}
     </div>
   );
 }

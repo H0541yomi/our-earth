@@ -1,6 +1,7 @@
 "use client";
 
-import { useRef, useState, type PointerEvent, type RefObject } from "react";
+import { useEffect, useRef, useState, type PointerEvent, type ReactNode, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import { clampPitch, LOOK_RADIANS_PER_PIXEL } from "@/lib/client/placement";
 import type { World } from "@/lib/client/worldSketch";
 
@@ -14,10 +15,15 @@ const TOUCH_LOOK_RADIANS_PER_PIXEL = LOOK_RADIANS_PER_PIXEL * 2;
 const TAP_MILLISECONDS = 300;
 const TAP_PIXELS = 10;
 
-const BRUSHES: { value: Brush; label: string }[] = [
-  { value: "place", label: "Place" },
-  { value: "delete", label: "Delete" },
-  { value: "ghost", label: "Ghost" },
+/** Brush buttons, shown as icons inside the palette: a solid cube, a trash can, and a dashed (ghost) cube. */
+const BRUSHES: { value: Brush; label: string; icon: ReactNode }[] = [
+  { value: "place", label: "Place brush", icon: <rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" /> },
+  {
+    value: "delete",
+    label: "Delete brush",
+    icon: <path d="M4 7h16M10 4h4M6 7l1 13h10l1-13M10 11v6M14 11v6" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />,
+  },
+  { value: "ghost", label: "Ghost brush", icon: <rect x="5" y="5" width="14" height="14" rx="2" fill="none" stroke="currentColor" strokeWidth="2" strokeDasharray="3 2.5" /> },
 ];
 
 /** Tells whether the main pointer is a finger, so the world uses touch controls instead of pointer lock. */
@@ -28,7 +34,8 @@ export function isTouchDevice(): boolean {
 /**
  * Mobile controls for the first-person world, in the style of mobile Minecraft: a left joystick moves relative to the view,
  * dragging anywhere else looks around, and a tap acts on the crosshair block with the chosen brush (place, delete or ghost).
- * Right-side buttons fly up and down while held, toggle sprint, and give kudos. The Ghost brush is the same state as the G key.
+ * The joystick flies along the view, so looking up or down and pushing forward climbs or dives. The brush icons render
+ * into the palette's brush slot; right-side buttons toggle sprint and give kudos. The Ghost brush is the same state as the G key.
  */
 export default function TouchControls({
   worldRef,
@@ -46,6 +53,10 @@ export default function TouchControls({
   const knob = useRef<HTMLDivElement>(null);
   const looks = useRef(new Map<number, { x: number; y: number; startX: number; startY: number; startTime: number }>());
   const activeBrush: Brush = ghostMode ? "ghost" : brush;
+  // The palette (rendered by Game in the same commit) holds an empty slot the brush icons portal into.
+  const [brushSlot, setBrushSlot] = useState<Element | null>(null);
+  // eslint-disable-next-line react-hooks/set-state-in-effect -- the slot only exists in the DOM after this commit
+  useEffect(() => setBrushSlot(document.querySelector(".brush-slot")), []);
 
   /** Starts tracking a look finger; also blurs any focused HUD control so menus opened by a tap close again. */
   function lookStart(event: PointerEvent<HTMLDivElement>) {
@@ -95,17 +106,6 @@ export default function TouchControls({
     if (knob.current) knob.current.style.transform = "";
   }
 
-  /** Fly up/down buttons hold their data-key (the same key the keyboard would hold) while pressed. */
-  function holdStart(event: PointerEvent<HTMLButtonElement>) {
-    event.currentTarget.setPointerCapture(event.pointerId);
-    worldRef.current.keys.add(event.currentTarget.dataset.key!);
-  }
-
-  /** Releases a fly button's key. */
-  function holdEnd(event: PointerEvent<HTMLButtonElement>) {
-    worldRef.current.keys.delete(event.currentTarget.dataset.key!);
-  }
-
   /** Picks a brush; the Ghost brush switches ghost mode on, any other switches it off. */
   function chooseBrush(value: Brush) {
     onGhostMode(value === "ghost");
@@ -114,7 +114,7 @@ export default function TouchControls({
     worldRef.current.deleteBrush = value === "delete"; // kept through Ghost, which the sketch checks first
   }
 
-  /** Turns sprint on or off for the joystick and the fly buttons. */
+  /** Turns sprint on or off for the joystick. */
   function toggleSprint() {
     worldRef.current.sprint = !sprint;
     setSprint(!sprint);
@@ -136,25 +136,28 @@ export default function TouchControls({
       >
         <div ref={knob} className="joystick-knob" />
       </div>
+      {brushSlot &&
+        createPortal(
+          BRUSHES.map((option) => (
+            <button
+              key={option.value}
+              className={`brush${activeBrush === option.value ? " on" : ""}`}
+              aria-label={option.label}
+              aria-pressed={activeBrush === option.value}
+              onClick={() => chooseBrush(option.value)}
+            >
+              <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">{option.icon}</svg>
+            </button>
+          )),
+          brushSlot,
+        )}
       <div className="touch-pad">
-        {BRUSHES.map((option) => (
-          <button
-            key={option.value}
-            className={`panel-button touch-button${activeBrush === option.value ? " on" : ""}`}
-            aria-pressed={activeBrush === option.value}
-            onClick={() => chooseBrush(option.value)}
-          >
-            {option.label}
-          </button>
-        ))}
         <button className="panel-button touch-button" onClick={() => onAction("kudos")} aria-label="Give kudos to the aimed cube">
           ♥
         </button>
         <button className={`panel-button touch-button${sprint ? " on" : ""}`} aria-pressed={sprint} onClick={toggleSprint}>
           Sprint
         </button>
-        <button className="panel-button touch-button fly-up" aria-label="Fly up" data-key="Space" onPointerDown={holdStart} onPointerUp={holdEnd} onPointerCancel={holdEnd}>▲</button>
-        <button className="panel-button touch-button fly-down" aria-label="Fly down" data-key="ShiftLeft" onPointerDown={holdStart} onPointerUp={holdEnd} onPointerCancel={holdEnd}>▼</button>
       </div>
     </>
   );
@@ -164,11 +167,10 @@ export default function TouchControls({
 export function TouchHelp() {
   return (
     <dl className="controls">
-      <dt>Left stick</dt><dd>move</dd>
+      <dt>Left stick</dt><dd>move where you look: look up or down to fly up or down</dd>
       <dt>Drag the screen</dt><dd>look around</dd>
       <dt>Tap</dt><dd>use the brush on the block under the crosshair</dd>
-      <dt>Place / Delete / Ghost</dt><dd>brush: build a cube, delete a cube or your ghost block, or place a free ghost block</dd>
-      <dt>▲ / ▼</dt><dd>hold to fly up / down</dd>
+      <dt>Brush icons</dt><dd>left of the colors: build a cube, delete a cube or your ghost block, or place a free ghost block</dd>
       <dt>Sprint</dt><dd>fly faster (tap again to stop)</dd>
       <dt>♥</dt><dd>give the aimed cube kudos</dd>
       <dt>Colors</dt><dd>swipe the color bar, tap a color</dd>

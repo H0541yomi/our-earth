@@ -193,7 +193,7 @@ function CoinIcon() {
 
 /**
  * Bottom-center palette (the fixed 16 colors plus this week's 3 limited colors, labeled with the time left) with the credit
- * balance ("4,230 / 6,000") and a coin icon on the left; the balance ticks up live.
+ * balance ("4,230 / 6,000") and a coin icon on the left; the balance ticks up live. On touch, the brush icons portal into its brush slot.
  * Each time `shortOfCredits` changes, the balance number flashes red and shakes.
  */
 export function Palette({
@@ -237,13 +237,18 @@ export function Palette({
           <strong key={shortOfCredits} className={shortOfCredits > 0 ? "short" : undefined}>{bank ? credits.toLocaleString() : "-"}</strong> / {bank ? bank.maxCredits.toLocaleString() : "-"}
         </span>
       </div>
-      <div className="swatches">{PALETTE.map((_, index) => swatch(index, `Color ${index + 1}`))}</div>
-      <div className="limited-colors" title="Limited-time colors: three new ones every Monday (UTC). Blocks keep their color after the week ends.">
-        <span className="limited-label">
-          Limited time
-          <span className="muted">{formatCountdown(weekEndsAt(now) - now)} left</span>
-        </span>
-        <div className="limited-swatches">{weekly.map((index, slot) => swatch(index, `Limited color ${slot + 1}`, " limited"))}</div>
+      {/* Touch brush icons portal in here; empty (hidden) on desktop. */}
+      <div className="brush-slot" />
+      {/* One sideways-scrolling row on touch; display: contents (no box) on desktop. */}
+      <div className="color-row">
+        <div className="swatches">{PALETTE.map((_, index) => swatch(index, `Color ${index + 1}`))}</div>
+        <div className="limited-colors" title="Limited-time colors: three new ones every Monday (UTC). Blocks keep their color after the week ends.">
+          <span className="limited-label">
+            Limited time
+            <span className="muted">{formatCountdown(weekEndsAt(now) - now)} left</span>
+          </span>
+          <div className="limited-swatches">{weekly.map((index, slot) => swatch(index, `Limited color ${slot + 1}`, " limited"))}</div>
+        </div>
       </div>
     </div>
   );

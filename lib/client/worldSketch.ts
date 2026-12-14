@@ -564,7 +564,7 @@ export function createWorldSketch(world: World, container: HTMLElement) {
       }
     }
 
-    /** Applies held keys and the touch joystick to the player for this frame, scaled by frame time. Does nothing unless the world is locked (playing). */
+    /** Applies held keys and the touch joystick (which follows the view pitch, so it also flies up and down) to the player for this frame, scaled by frame time. Does nothing unless the world is locked (playing). */
     function movePlayer() {
       if (!world.locked) return;
       const held = (code: string) => (world.keys.has(code) ? 1 : 0);
@@ -576,8 +576,9 @@ export function createWorldSketch(world: World, container: HTMLElement) {
         world.yaw,
         {
           right: held("KeyD") - held("KeyA") + world.stick.right,
-          forward: held("KeyW") - held("KeyS") + world.stick.forward,
-          up: held("Space") - held("ShiftLeft") - held("ShiftRight"),
+          // The joystick flies along the view (look up and push forward to rise), since touch has no up/down buttons.
+          forward: held("KeyW") - held("KeyS") + world.stick.forward * Math.cos(world.pitch),
+          up: held("Space") - held("ShiftLeft") - held("ShiftRight") + world.stick.forward * Math.sin(world.pitch),
         },
         dtSeconds,
       );
