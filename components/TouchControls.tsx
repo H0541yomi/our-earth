@@ -109,7 +109,9 @@ export default function TouchControls({
   /** Picks a brush; the Ghost brush switches ghost mode on, any other switches it off. */
   function chooseBrush(value: Brush) {
     onGhostMode(value === "ghost");
-    if (value !== "ghost") setBrush(value);
+    if (value === "ghost") return;
+    setBrush(value);
+    worldRef.current.deleteBrush = value === "delete"; // kept through Ghost, which the sketch checks first
   }
 
   /** Turns sprint on or off for the joystick and the fly buttons. */

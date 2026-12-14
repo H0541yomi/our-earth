@@ -55,6 +55,8 @@ export type World = {
   stick: { right: number; forward: number };
   /** Touch sprint toggle: moves SPRINT_MULTIPLIER times faster, like holding Ctrl. */
   sprint: boolean;
+  /** Touch Delete brush: a tap deletes, so only the red outline of the aimed cube is drawn, not the placement preview. */
+  deleteBrush: boolean;
   colorIndex: number;
   /** False when the balance is known to be below the local cube price: the placement preview turns gray. */
   canAfford: boolean;
@@ -98,6 +100,7 @@ export function createWorld(origin: LatLng, headingDegrees: number, ghostVisibil
     keys: new Set(),
     stick: { right: 0, forward: 0 },
     sprint: false,
+    deleteBrush: false,
     colorIndex: 5,
     canAfford: true,
     ghostMode: false,
@@ -659,6 +662,7 @@ export function createWorldSketch(world: World, container: HTMLElement) {
           p.box(CUBE_SIDE_METERS * 1.03);
           p.pop();
         }
+        if (world.deleteBrush && !world.ghostMode) return;
         p.push();
         p.translate(x, y, z);
         if (ready) {
