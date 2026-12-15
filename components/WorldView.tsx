@@ -37,8 +37,6 @@ const COST_REFRESH_MILLISECONDS = 20_000;
  * so it runs at most this often; slots placed in between are walked together on the next run. Ghosts live 20 minutes.
  */
 const STRUCTURE_REFRESH_MILLISECONDS = 30_000;
-/** localStorage key set once the player has closed the controls help, so it only opens by itself on the first visit. */
-const HELP_SEEN_KEY = "our-earth:help-seen";
 /** localStorage key for the player's ghost visibility choice. */
 const GHOST_VISIBILITY_KEY = "our-earth:ghost-visibility";
 
@@ -92,7 +90,7 @@ function isTyping(): boolean {
  * ghost mode to build it for real), E to give someone's cube kudos (pays its builder if online), R to report.
  * The top-right ghost menu picks which ghost blocks show (none, private, public). Loads and polls nearby cubes and ghosts, shows a
  * minimap (click it to go back to the globe) and the player's coordinates. Esc frees the mouse so HUD elements can be clicked;
- * the ? button opens the controls help, which also opens by itself on the first visit. On touch devices TouchControls
+ * the ? button opens the controls help. On touch devices TouchControls
  * (joystick, drag to look, tap with a brush) replaces pointer lock, the mouse and the keys.
  */
 export default function WorldView(props: Props) {
@@ -110,7 +108,7 @@ export default function WorldView(props: Props) {
   const [hover, setHover] = useState<Cube | null>(null);
   const [coordinates, setCoordinates] = useState({ latitude: start.latitude, longitude: start.longitude });
   const [cost, setCost] = useState<number | null>(null);
-  const [helpOpen, setHelpOpen] = useState(() => !localStorage.getItem(HELP_SEEN_KEY));
+  const [helpOpen, setHelpOpen] = useState(false);
   /** Runs a touch tap or button action; set by the world effect, where the place/delete/ghost/kudos functions live. */
   const touchActionRef = useRef<(action: TouchAction) => void>(() => {});
 
@@ -128,11 +126,8 @@ export default function WorldView(props: Props) {
     setGhostVisibility(visibility);
   }, []);
 
-  /** Closes the controls help and remembers that the player has seen it. */
-  const closeHelp = useCallback(() => {
-    localStorage.setItem(HELP_SEEN_KEY, "1");
-    setHelpOpen(false);
-  }, []);
+  /** Closes the controls help. */
+  const closeHelp = useCallback(() => setHelpOpen(false), []);
 
   useEffect(() => {
     latest.current = props;
