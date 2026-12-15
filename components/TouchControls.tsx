@@ -164,18 +164,15 @@ export default function TouchControls({
   );
 }
 
-/** The touch version of the controls list in the help dialog. */
+/** The touch version of the help dialog: touch controls need no list, so it explains the brushes, ghost blocks and kudos instead. */
 export function TouchHelp() {
   return (
-    <dl className="controls">
-      <dt>Joystick</dt><dd>move</dd>
-      <dt>Look up / down</dt><dd>fly up / down</dd>
-      <dt>Joystick to edge</dt><dd>fly faster</dd>
-      <dt>Drag</dt><dd>look around</dd>
-      <dt>Tap</dt><dd>use brush</dd>
-      <dt>Brushes</dt><dd>place, delete, ghost block</dd>
-      <dt>Thumbs up</dt><dd>give kudos</dd>
-      <dt>Color bar</dt><dd>change color</dd>
-    </dl>
+    <>
+      <p>
+        Use the edit mode buttons to switch between placing, deleting, and placing ghost blocks. Ghost blocks are temporary,
+        and you can also toggle their visibility in the menu.
+      </p>
+      <p>If you like a structure, you can like a block to give its creator some credits.</p>
+    </>
   );
 }

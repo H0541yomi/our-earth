@@ -163,6 +163,7 @@ main[data-mode="world"] .profile-button { right: 100px; }
 .modal { display: grid; gap: 12px; padding: 20px 24px; width: min(560px, calc(100vw - 32px)); background: rgba(18, 18, 22, 0.92); animation: pop 180ms var(--ease-out); }
 .modal-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
 .modal h2 { margin: 0; font-size: 18px; }
+.modal > p { margin: 0; line-height: 1.5; }
 .modal > .panel-button { justify-self: start; }
 .controls { display: grid; grid-template-columns: auto 1fr; gap: 4px 16px; margin: 0; }
 .controls dt { font-weight: 600; }
