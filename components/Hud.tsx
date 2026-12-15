@@ -88,7 +88,6 @@ export function ProfileButton({ me, onSave }: { me: Me | null; onSave: (displayN
             <input value={draft} onChange={(event) => setDraft(event.target.value)} maxLength={20} aria-label="Your name" autoFocus />
             <button className="panel-button" disabled={saving}>Save</button>
           </form>
-          <span className="muted">Shown on every cube you build, including the ones you already placed.</span>
         </Modal>
       )}
     </>
