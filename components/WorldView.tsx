@@ -589,7 +589,7 @@ export default function WorldView(props: Props) {
       {ghostMode && <div className="panel ghost-badge">Ghost mode</div>}
       <div className="panel world-coordinates" aria-label="Your coordinates and the price of a cube here">
         {coordinates.latitude.toFixed(5)}, {coordinates.longitude.toFixed(5)}
-        {cost !== null && <div className="world-cost">{cost.toLocaleString()} credits per cube here</div>}
+        {!!cost && <div className="world-cost">{cost.toLocaleString()} credits per cube here</div>}
       </div>
       {!locked && !helpOpen && <div className="panel play-hint">Click to play</div>}
       <GhostVisibilityMenu value={ghostVisibility} onChange={changeGhostVisibility} />

@@ -18,7 +18,7 @@ async function main() {
   const { listCubes, listTops, placeCube, removeCube, teleportTarget } = await import("../lib/server/cubes");
   const { awardCredits, creditsPerSecondFor, readCreditBank, refundCredits, spendCredits } = await import("../lib/server/credits");
   const { activityMultiplier, baseCost, placementCost } = await import("../lib/server/pricing");
-  const { BASE_PLACE_COST, MAX_CREDITS } = await import("../lib/constants");
+  const { BASE_PLACE_COST, BLOCKS_FREE, MAX_CREDITS } = await import("../lib/constants");
   const { ApiFailure } = await import("../lib/server/http");
   const { query } = await import("../lib/db");
 
@@ -154,8 +154,8 @@ async function main() {
   await awardCredits(awardedNewcomer.key, 10, rate);
   assert.equal(Math.round((await readCreditBank(awardedNewcomer.key, rate)).credits), MAX_CREDITS + 10, "no bank row yet = full, plus the award");
 
-  // a drained bank cannot place, and the failure leaves no cube behind
-  assert.equal(await codeOf(placeCube(spender, { latitude: 50, longitude: 50, level: 0, colorIndex: 1 })), "no_credits");
+  // a drained bank cannot place (unless blocks are free), and the failure leaves no cube behind
+  assert.equal(await codeOf(placeCube(spender, { latitude: 50, longitude: 50, level: 0, colorIndex: 1 })), BLOCKS_FREE ? "ok" : "no_credits");
 
   // remove: ok, again -> not_found, the freed cell can be placed again, and the cursor feed reports it
   const builder = await newActor();
@@ -177,7 +177,8 @@ async function main() {
   await query("update cubes set paid_credits = 123 where id = $1", [undoPlaced.cube.id]); // stands in for "the price has changed since"
   const undone = await removeCube(undoer, { cubeId: undoPlaced.cube.id });
   assert.equal(undone.refunded, 123, "refunds the stored price, not today's");
-  assert.ok(Math.abs(undone.credits - (undoPlaced.credits + 123)) < 1, "free, plus the refund");
+  // free mode never creates a bank row, so there is no balance to refund into
+  if (!BLOCKS_FREE) assert.ok(Math.abs(undone.credits - (undoPlaced.credits + 123)) < 1, "free, plus the refund");
   const older = await placeCube(undoer, { latitude: 63, longitude: 63.001, level: 0, colorIndex: 1 });
   await placeCube(undoer, { latitude: 63, longitude: 63.002, level: 0, colorIndex: 1 });
   assert.equal((await removeCube(undoer, { cubeId: older.cube.id })).refunded, 0, "only the most recent cube");
@@ -214,7 +215,7 @@ async function main() {
   assert.equal((await likeCube(heavyLiker, { cubeId: likeable[LIKES_PER_DAY].cube.id })).builderOnline, false, "yesterday's likes do not count");
 
   const live = await query<{ count: number }>("select count(*)::int as count from cubes where removed_at is null");
-  assert.equal(live[0].count, 15);
+  assert.equal(live[0].count, BLOCKS_FREE ? 16 : 15); // free mode lets the drained spender place too
 
   // activity: a burst of placements in one ~1 km tile raises its price
   const before = await placementCost(45.005, 7.005);

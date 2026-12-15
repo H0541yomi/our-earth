@@ -1,6 +1,6 @@
 /** Cubes: placing and deleting (grid snap, credit bank, and race safety), reading a map box, and stack tops for the map. */
 import { isColorAvailable } from "../colors";
-import { MAX_BUILD_HEIGHT_CUBES, UNDO_SECONDS } from "../constants";
+import { BLOCKS_FREE, MAX_BUILD_HEIGHT_CUBES, UNDO_SECONDS } from "../constants";
 import { query } from "../db";
 import { cellCenter, cellFor, cellKey } from "../grid";
 import type { Actor } from "../session";
@@ -56,6 +56,7 @@ async function currentCreditsPerSecond(): Promise<number> {
  * Callers must refundCredits with the returned price if the action it paid for does not happen.
  */
 async function requireCredits(actorKey: string, latitude: number, longitude: number): Promise<number> {
+  if (BLOCKS_FREE) return 0;
   const cost = await placementCost(latitude, longitude);
   if (await spendCredits(actorKey, cost, await currentCreditsPerSecond())) return cost;
   throw new ApiFailure(429, "no_credits", `not enough credits (this spot costs ${cost})`);
@@ -66,7 +67,7 @@ export async function priceAt(search: URLSearchParams): Promise<CostResponse> {
   const latitude = numberParam(search, "latitude");
   const longitude = numberParam(search, "longitude");
   if (Math.abs(latitude) > 90 || Math.abs(longitude) > 180) throw new ApiFailure(400, "invalid", "bad coordinates");
-  return { cost: await placementCost(latitude, longitude) };
+  return { cost: BLOCKS_FREE ? 0 : await placementCost(latitude, longitude) };
 }
 
 /**
