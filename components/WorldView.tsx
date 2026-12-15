@@ -126,6 +126,29 @@ export default function WorldView(props: Props) {
     setGhostVisibility(visibility);
   }, []);
 
+  /** Deletes all of my ghost blocks, here and on the server, so other players stop seeing them too. */
+  const clearMyGhosts = useCallback(async () => {
+    const world = worldRef.current;
+    /** Drops my ghosts from the local map; returns how many went. */
+    const dropMine = () => {
+      let count = 0;
+      for (const [key, ghost] of world.ghosts) {
+        if (!ghost.mine) continue;
+        world.ghosts.delete(key);
+        count += 1;
+      }
+      if (count) world.ghostsDirty = true;
+      return count;
+    };
+    const count = dropMine();
+    if (!count) return latest.current.onToast("You have no ghost blocks");
+    const body: RemoveGhostRequest = { all: true };
+    await postJson("/api/ghosts/remove", body).catch(() => latest.current.onToast("Clearing ghost blocks failed. Try again"));
+    // A poll that was in flight during the delete can bring them back once; drop those too.
+    // ponytail: a ghost placement still in flight lands after the delete and stays until it expires.
+    dropMine();
+  }, []);
+
   /** Closes the controls help. */
   const closeHelp = useCallback(() => setHelpOpen(false), []);
 
@@ -595,7 +618,7 @@ export default function WorldView(props: Props) {
         {!!cost && <div className="world-cost">{cost.toLocaleString()} credits per cube here</div>}
       </div>
       {!locked && !helpOpen && <div className="panel play-hint">Click to play</div>}
-      <GhostVisibilityMenu value={ghostVisibility} onChange={changeGhostVisibility} />
+      <GhostVisibilityMenu value={ghostVisibility} onChange={changeGhostVisibility} onClearMine={clearMyGhosts} />
       <button className="panel-button icon-button help-button" data-hud onClick={() => setHelpOpen(true)} aria-label="Controls help" title="Controls">
         ?
       </button>

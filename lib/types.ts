@@ -66,7 +66,7 @@ export type CubesResponse = { cubes: Cube[]; latestId: number; removedIds: numbe
  * POST /api/ghosts/refresh { ghostIds } restarts the lifetime of the caller's own live ghosts among them; responds { ok: true }.
  */
 export type GhostResponse = { id: number };
-export type RemoveGhostRequest = { ghostId: number };
+export type RemoveGhostRequest = { ghostId: number } | { all: true };
 export type RefreshGhostsRequest = { ghostIds: number[] };
 
 /**

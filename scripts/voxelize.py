@@ -7,7 +7,8 @@ Run:  blender -b <model.blend> -P scripts/voxelize.py -- --out blocks.json [opti
   or: blender -b -P scripts/voxelize.py -- --input <model.glb|.gltf|.obj|.fbx|.vrm> --out blocks.json [options]
 Options: --height N (blocks tall, default 20), --solid (fill the inside; default is a hollow shell),
   --front +x|-x|+y|-y (the axis the model faces, default -y, Blender's front view), --arms-down DEGREES and --head-scale FACTOR (pose
-  a VRM: lower T-pose arms, enlarge the head), --preview out.png (render the block result), --material-color NAME=INDEX (repeatable: materials whose
+  a VRM: lower T-pose arms, enlarge the head), --keep-all (keep every separate group of blocks, e.g. a city's buildings;
+  default keeps only the largest), --preview out.png (render the block result), --material-color NAME=INDEX (repeatable: materials whose
   name contains NAME, case-insensitive, use PALETTE[INDEX], for when two parts snap to the same color).
 """
 import argparse
@@ -40,6 +41,7 @@ def parse_arguments():
     parser.add_argument("--out", required=True)
     parser.add_argument("--height", type=int, default=20)
     parser.add_argument("--solid", action="store_true")
+    parser.add_argument("--keep-all", action="store_true")
     parser.add_argument("--front", default="-y", choices=["+x", "-x", "+y", "-y"])
     parser.add_argument("--arms-down", type=float, default=0)
     parser.add_argument("--head-scale", type=float, default=1)
@@ -239,7 +241,7 @@ def largest_component(cells):
     return best
 
 
-def voxelize(height_blocks, solid, front, overrides):
+def voxelize(height_blocks, solid, front, overrides, keep_all=False):
     """Scales the scene to height_blocks tall and returns its blocks as [east, north, up, colorIndex] lists."""
     vertices, triangles, uvs, sources = collect_triangles(front, overrides)
     tree = BVHTree.FromPolygons([Vector(vertex) for vertex in vertices], triangles)
@@ -266,7 +268,7 @@ def voxelize(height_blocks, solid, front, overrides):
     for step in NEIGHBOR_STEPS:
         exposed |= shifted(outside, step)
     filled = ~outside if solid else ~outside & exposed
-    cells = largest_component(map(tuple, np.argwhere(filled)))
+    cells = list(map(tuple, np.argwhere(filled))) if keep_all else largest_component(map(tuple, np.argwhere(filled)))
     blocks = []
     for x, y, z in cells:
         center = center_of(x, y, z)
@@ -325,7 +327,7 @@ def main():
     if options.arms_down or options.head_scale != 1:
         pose_statue(options.arms_down, options.head_scale)
     overrides = {part.lower(): int(index) for part, index in (item.rsplit("=", 1) for item in options.material_color)}
-    blocks = voxelize(options.height, options.solid, options.front, overrides)
+    blocks = voxelize(options.height, options.solid, options.front, overrides, options.keep_all)
     with open(options.out, "w") as file:
         json.dump({"blocks": blocks}, file, separators=(",", ":"))
     print(f"voxelize: {len(blocks)} blocks, {max(block[2] for block in blocks) + 1} tall -> {options.out}")

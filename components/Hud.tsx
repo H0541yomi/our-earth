@@ -147,9 +147,14 @@ const GHOST_VISIBILITY_OPTIONS: { value: GhostVisibility; label: string; descrip
 
 /**
  * Top-right ghost visibility switch for the world: an icon of the current mode that expands on hover (or keyboard focus)
- * into the three modes with their descriptions. Marked data-hud so clicking it never grabs the mouse for the world.
+ * into the three modes with their descriptions, then a divider and a button that clears the player's own ghost blocks.
+ * Marked data-hud so clicking it never grabs the mouse for the world.
  */
-export function GhostVisibilityMenu({ value, onChange }: { value: GhostVisibility; onChange: (visibility: GhostVisibility) => void }) {
+export function GhostVisibilityMenu({ value, onChange, onClearMine }: {
+  value: GhostVisibility;
+  onChange: (visibility: GhostVisibility) => void;
+  onClearMine: () => void;
+}) {
   const current = GHOST_VISIBILITY_OPTIONS.find((option) => option.value === value)!;
   return (
     <div className="ghost-menu" data-hud>
@@ -173,6 +178,16 @@ export function GhostVisibilityMenu({ value, onChange }: { value: GhostVisibilit
               </span>
             </button>
           ))}
+          <hr className="ghost-menu-divider" />
+          <button className="ghost-option" onClick={onClearMine}>
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3" />
+            </svg>
+            <span>
+              <strong>Clear mine</strong>
+              <span className="muted">Delete all your ghost blocks</span>
+            </span>
+          </button>
         </div>
       </div>
     </div>

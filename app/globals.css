@@ -85,6 +85,7 @@ main[data-mode="world"] .profile-button { right: 100px; }
 .ghost-option > span { display: grid; }
 .ghost-option:hover { background: rgba(255, 255, 255, 0.07); }
 .ghost-option.selected { background: rgba(170, 235, 255, 0.14); color: #aaebff; }
+.ghost-menu-divider { margin: 4px 6px; border: 0; border-top: 1px solid var(--panel-border); }
 .navigation-options { display: grid; gap: 8px; }
 .navigation-options .panel-button { display: grid; gap: 2px; text-align: left; padding: 10px 12px; }
 .navigation-options .panel-button:disabled { opacity: 0.6; cursor: progress; }

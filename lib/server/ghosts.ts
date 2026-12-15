@@ -37,8 +37,15 @@ export async function placeGhost(actor: Actor, body: unknown): Promise<GhostResp
   return { id: Number(rows[0].id) };
 }
 
-/** Removes one of the actor's own ghosts early, so public viewers see it go. Someone else's or an expired ghost is a no-op. */
+/**
+ * Removes one of the actor's own ghosts early (`{ ghostId }`), or all of them (`{ all: true }`), so public viewers see
+ * them go. Someone else's or an expired ghost is a no-op.
+ */
 export async function removeGhost(actor: Actor, body: unknown): Promise<{ ok: true }> {
+  if (isRecord(body) && body.all === true) {
+    await query("delete from ghosts where actor_key = $1", [actor.key]);
+    return { ok: true };
+  }
   const ghostId = isRecord(body) ? body.ghostId : undefined;
   if (!Number.isInteger(ghostId) || (ghostId as number) <= 0) throw new ApiFailure(400, "invalid", "ghostId must be a positive integer");
   await query("delete from ghosts where id = $1 and actor_key = $2", [ghostId, actor.key]);
