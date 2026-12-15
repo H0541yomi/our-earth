@@ -99,6 +99,8 @@ export default function WorldView(props: Props) {
   const canvasHost = useRef<HTMLDivElement>(null);
   const sketchRef = useRef<P5 | null>(null);
   const worldRef = useRef(worldFor(start));
+  // FILM-HOOK (local only, not committed): lets the promo capture script steer the camera.
+  useEffect(() => { (window as unknown as { ourEarthWorld: unknown }).ourEarthWorld = worldRef.current; }, []);
   const latest = useRef(props);
   // Touch devices have no pointer lock: the world counts as locked (playing) from the start.
   const [touch] = useState(isTouchDevice);

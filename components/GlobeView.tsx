@@ -26,41 +26,50 @@ const TELEPORT_STANDOFF_METERS = 12;
 /** Typing pauses this long before place suggestions are fetched, so one word sends one request, not one per key. */
 const SUGGEST_DELAY_MILLISECONDS = 250;
 const MAX_SUGGESTIONS = 8;
-/** Photon's free public server is sometimes slow or down; past this its answer is dropped and our own town list is used. */
-const PHOTON_TIMEOUT_MILLISECONDS = 3000;
-/** After Photon fails, typing skips it (straight to the town list) for this long, so a Photon outage does not slow every keystroke. */
-const PHOTON_RETRY_MILLISECONDS = 60_000;
-/** Date.now() before which Photon is skipped; set when it fails. Shared by every search box on the page. */
-let photonSkippedUntil = 0;
+/** Public MapTiler key, locked to the site's origins in the MapTiler dashboard. Without one, search uses only our town list. */
+const MAPTILER_KEY = process.env.NEXT_PUBLIC_MAPTILER_KEY;
+/** Past this MapTiler's answer is dropped and our own town list is used. */
+const MAPTILER_TIMEOUT_MILLISECONDS = 3000;
+/** After MapTiler fails (down, or the month's quota is used up), typing skips it for this long so every keystroke is not slowed. */
+const MAPTILER_RETRY_MILLISECONDS = 60_000;
+/** Date.now() before which MapTiler is skipped; set when it fails. Shared by every search box on the page. */
+let mapTilerSkippedUntil = 0;
 
-type PhotonFeature = { geometry: { coordinates: [number, number] }; properties: Record<string, string | undefined> };
+/** MapTiler leaves landmarks (poi) out unless asked, and asking for any type means listing all of them. */
+const MAPTILER_TYPES = "country,region,subregion,county,municipality,municipal_district,locality,neighbourhood,place,postal_code,address,road,poi";
 
-/** Asks Photon (OpenStreetMap search built for search-as-you-type) for landmarks, streets and small towns matching partly typed text. */
-async function photonPlaces(text: string, signal: AbortSignal): Promise<Place[]> {
-  const response = await fetch(`https://photon.komoot.io/api/?limit=${MAX_SUGGESTIONS}&q=${encodeURIComponent(text)}`, {
-    signal: AbortSignal.any([signal, AbortSignal.timeout(PHOTON_TIMEOUT_MILLISECONDS)]),
-  });
-  const { features } = (await response.json()) as { features: PhotonFeature[] };
-  return features.map(({ geometry, properties }) => {
-    const name = properties.name ?? properties.street ?? properties.city ?? "Unnamed place";
-    const detail = [properties.city, properties.state, properties.country].filter((part) => part && part !== name);
-    return { name, detail: [...new Set(detail)].join(", "), latitude: geometry.coordinates[1], longitude: geometry.coordinates[0] };
-  });
+type MapTilerFeature = { text: string; place_name: string; center: [number, number] };
+
+/** Asks MapTiler's geocoder (search-as-you-type) for landmarks, streets and towns matching partly typed text. */
+async function mapTilerPlaces(text: string, signal: AbortSignal): Promise<Place[]> {
+  const response = await fetch(
+    `https://api.maptiler.com/geocoding/${encodeURIComponent(text)}.json?key=${MAPTILER_KEY}&autocomplete=true&limit=${MAX_SUGGESTIONS}&types=${MAPTILER_TYPES}`,
+    { signal: AbortSignal.any([signal, AbortSignal.timeout(MAPTILER_TIMEOUT_MILLISECONDS)]) },
+  );
+  if (!response.ok) throw new Error(`MapTiler answered ${response.status}`);
+  const { features } = (await response.json()) as { features: MapTilerFeature[] };
+  return features.map(({ text: name, place_name: fullName, center }) => ({
+    name,
+    detail: fullName.startsWith(name) ? fullName.slice(name.length).replace(/^,\s*/, "") : fullName,
+    latitude: center[1],
+    longitude: center[0],
+  }));
 }
 
 /**
- * Returns suggestions for partly typed text: Photon's (landmarks, streets, towns) when it answers in time with any,
- * otherwise our own town list's (/api/places, always up). Null when a newer query cancelled this one.
+ * Returns suggestions for partly typed text: MapTiler's (landmarks, streets, towns) when it answers in time with any,
+ * otherwise our own town list's (/api/places, always up). `fromMapTiler` says whose they are, for the credit line.
+ * Null when a newer query cancelled this one.
  */
-async function suggestPlaces(text: string, signal: AbortSignal): Promise<Place[] | null> {
-  if (Date.now() >= photonSkippedUntil) {
-    const found = await photonPlaces(text, signal).catch(() => null);
+async function suggestPlaces(text: string, signal: AbortSignal): Promise<{ places: Place[]; fromMapTiler: boolean } | null> {
+  if (MAPTILER_KEY && Date.now() >= mapTilerSkippedUntil) {
+    const found = await mapTilerPlaces(text, signal).catch(() => null);
     if (signal.aborted) return null;
-    if (found?.length) return found;
-    if (!found) photonSkippedUntil = Date.now() + PHOTON_RETRY_MILLISECONDS;
+    if (found?.length) return { places: found, fromMapTiler: true };
+    if (!found) mapTilerSkippedUntil = Date.now() + MAPTILER_RETRY_MILLISECONDS;
   }
   const fallback = await getJson<PlacesResponse>(`/api/places?q=${encodeURIComponent(text)}`).then((data) => data.places, () => []);
-  return signal.aborted ? null : fallback;
+  return signal.aborted ? null : { places: fallback, fromMapTiler: false };
 }
 
 /** Zooming out stops once the globe's diameter is this share of the map's shorter side. */
@@ -109,6 +118,8 @@ export default function GlobeView({ active, flyTarget, onDropAvatar, onToast }: 
   const [dragPoint, setDragPoint] = useState<{ x: number; y: number } | null>(null);
   const [query, setQuery] = useState("");
   const [places, setPlaces] = useState<Place[]>([]);
+  /** True when the suggestions came from MapTiler, whose data needs a credit line. */
+  const [fromMapTiler, setFromMapTiler] = useState(false);
   /** Which suggestion the arrow keys have highlighted (-1 = none: Enter takes the first). */
   const [highlighted, setHighlighted] = useState(-1);
   const [navigationOpen, setNavigationOpen] = useState(false);
@@ -132,7 +143,8 @@ export default function GlobeView({ active, flyTarget, onDropAvatar, onToast }: 
     const timer = setTimeout(async () => {
       const found = await suggestPlaces(text, controller.signal);
       if (!found) return;
-      setPlaces(found);
+      setPlaces(found.places);
+      setFromMapTiler(found.fromMapTiler);
       setHighlighted(-1);
     }, SUGGEST_DELAY_MILLISECONDS);
     return () => {
@@ -387,6 +399,12 @@ export default function GlobeView({ active, flyTarget, onDropAvatar, onToast }: 
                   </li>
                 ))}
               </ul>
+            )}
+            {places.length > 0 && fromMapTiler && (
+              <small className="muted place-credit">
+                <a href="https://www.maptiler.com/copyright/" target="_blank" rel="noreferrer">© MapTiler</a>{" "}
+                <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">© OpenStreetMap contributors</a>
+              </small>
             )}
           </div>
         </Modal>

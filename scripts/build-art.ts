@@ -9,6 +9,10 @@
  *            bulk insert, backdated so the art does not raise the area's block price
  *   live     <blueprint> --latitude L --longitude L [--heading D] --bots N --seconds S
  *            N online bots build it bottom-up over S seconds, each in its own slice of the footprint
+ *   crew     <blueprint> --latitude L --longitude L [--heading D] --url https://… --bots N
+ *            N real clients place it through the game's HTTP API (POST /api/cubes, one player cookie each), every one in
+ *            its own district, wandering its walls a few layers at a time in bursts and pauses like a person; needs no
+ *            DATABASE_URL (the bots' tokens still go to the registry, so `clean` can take it back)
  *   ghost    <blueprint> --latitude L --longitude L [--heading D] --seconds S [--hold S]
  *            one online bot lays it as ghost blocks over S seconds, then stays online --hold more seconds
  *   clean    [--latitude L --longitude L --radius 100]
@@ -41,7 +45,7 @@ const { positionals, values: options } = parseArgs({
   allowPositionals: true,
   options: {
     latitude: { type: "string" }, longitude: { type: "string" }, heading: { type: "string", default: "0" },
-    bots: { type: "string", default: "3" }, seconds: { type: "string", default: "60" }, hold: { type: "string", default: "0" },
+    bots: { type: "string", default: "3" }, url: { type: "string" }, seconds: { type: "string", default: "60" }, hold: { type: "string", default: "0" },
     "age-days": { type: "string", default: "8" }, radius: { type: "string", default: "100" }, "dry-run": { type: "boolean", default: false },
   },
 });
@@ -215,6 +219,116 @@ async function liveCubesIn(box: ReturnType<typeof boxOf>): Promise<number> {
   return Number(rows[0].count);
 }
 
+/** Splits placements into `count` districts of about equal size, by halving the footprint along its longer side (whole columns stay together). */
+function districts(placements: Placement[], count: number): Placement[][] {
+  if (count <= 1) return [placements];
+  const easts = placements.map((placement) => placement.east);
+  const norths = placements.map((placement) => placement.north);
+  const alongEast = Math.max(...easts) - Math.min(...easts) >= Math.max(...norths) - Math.min(...norths);
+  const coordinate = (placement: Placement) => (alongEast ? placement.east : placement.north);
+  const sorted = [...placements].sort((first, second) => coordinate(first) - coordinate(second));
+  const firstCount = Math.floor(count / 2);
+  let cut = Math.round((sorted.length * firstCount) / count);
+  while (cut < sorted.length && cut > 0 && coordinate(sorted[cut]) === coordinate(sorted[cut - 1])) cut += 1;
+  return [...districts(sorted.slice(0, cut), firstCount), ...districts(sorted.slice(cut), count - firstCount)];
+}
+
+/**
+ * Orders one district the way a person would build it: a few layers at a time from the ground up, and inside those layers
+ * a wandering walk to a near unbuilt block (one of the three nearest, so the path is not machine-perfect).
+ * ponytail: O(n²) per band of layers, fine for a few thousand blocks per builder.
+ */
+function humanOrder(placements: Placement[]): Placement[] {
+  const LAYERS_PER_BAND = 3;
+  const bands = new Map<number, Placement[]>();
+  for (const placement of placements) {
+    const band = Math.floor(placement.level / LAYERS_PER_BAND);
+    bands.set(band, [...(bands.get(band) ?? []), placement]);
+  }
+  const ordered: Placement[] = [];
+  for (const band of [...bands.keys()].sort((first, second) => first - second)) {
+    const left = bands.get(band)!;
+    let at = ordered.at(-1) ?? left[Math.floor(Math.random() * left.length)];
+    while (left.length) {
+      const distance = (placement: Placement) => Math.hypot(placement.east - at.east, placement.north - at.north, 1.5 * (placement.level - at.level));
+      const nearest = left.map((placement, index) => ({ index, distance: distance(placement) })).sort((first, second) => first.distance - second.distance);
+      const pick = nearest[Math.floor(Math.random() * Math.min(3, nearest.length))].index;
+      at = left.splice(pick, 1)[0];
+      ordered.push(at);
+    }
+  }
+  return ordered;
+}
+
+/** Seconds a builder waits before its next block: quick taps inside a burst, then a breather, now and then a long look around. */
+function humanGapSeconds(state: { burstLeft: number }): number {
+  if (state.burstLeft > 0) {
+    state.burstLeft -= 1;
+    return 0.2 + Math.random() * 0.5;
+  }
+  state.burstLeft = 3 + Math.floor(Math.random() * 8);
+  const roll = Math.random();
+  return roll < 0.7 ? 0.8 + Math.random() * 2.2 : roll < 0.95 ? 3 + Math.random() * 4 : 10 + Math.random() * 10;
+}
+
+/** Gets (or makes) count named bot players through the HTTP API: a fresh token is a new guest, and POST /api/me names it. */
+async function ensureApiBots(url: string, count: number): Promise<Bot[]> {
+  const registry = readRegistry();
+  const unused = shuffled(BOT_NAMES.filter((name) => !registry.some((bot) => bot.name === name)));
+  while (registry.length < count) {
+    const name = unused.pop();
+    if (!name) throw new Error(`at most ${BOT_NAMES.length} bots`);
+    const bot = { token: randomUUID(), name };
+    const response = await fetch(`${url}/api/me`, {
+      method: "POST", headers: { "content-type": "application/json", cookie: `gp_guest=${bot.token}` }, body: JSON.stringify({ displayName: name }),
+    });
+    if (!response.ok) throw new Error(`naming ${name}: ${response.status} ${await response.text()}`);
+    registry.push(bot);
+    writeFileSync(REGISTRY_PATH, JSON.stringify(registry, null, 2) + "\n");
+  }
+  return shuffled(registry).slice(0, count);
+}
+
+/** Runs one builder: places its blocks in order through POST /api/cubes at a human pace, counting results into progress. */
+async function crewMember(url: string, bot: Bot, placements: Placement[], progress: { placed: number; taken: number; failed: number }): Promise<void> {
+  const state = { burstLeft: 0 };
+  await new Promise((resolve) => setTimeout(resolve, Math.random() * 8000)); // people do not all start on the same second
+  for (const placement of placements) {
+    const body = JSON.stringify({ latitude: placement.latitude, longitude: placement.longitude, level: placement.level, colorIndex: placement.colorIndex });
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const response = await fetch(`${url}/api/cubes`, { method: "POST", headers: { "content-type": "application/json", cookie: `gp_guest=${bot.token}` }, body });
+        if (response.ok) progress.placed += 1;
+        else if (response.status === 409) progress.taken += 1;
+        else if (attempt === 2) progress.failed += 1;
+        else continue;
+        break;
+      } catch {
+        if (attempt === 2) progress.failed += 1;
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, humanGapSeconds(state) * 1000));
+  }
+}
+
+/** Builds a blueprint with N API clients at once and prints progress every 30 seconds. */
+async function crew(url: string, placements: Placement[], botCount: number): Promise<number> {
+  const bots = await ensureApiBots(url, botCount);
+  const plans = districts(placements, bots.length).map(humanOrder);
+  plans.forEach((plan, index) => console.log(`  ${bots[index].name}: ${plan.length} blocks`));
+  const progress = { placed: 0, taken: 0, failed: 0 };
+  const started = Date.now();
+  const timer = setInterval(() => {
+    const minutes = (Date.now() - started) / 60_000;
+    console.log(`${minutes.toFixed(1)} min: placed ${progress.placed}, taken ${progress.taken}, failed ${progress.failed} of ${placements.length}`);
+  }, 30_000);
+  await Promise.all(plans.map((plan, index) => crewMember(url, bots[index], plan, progress)));
+  clearInterval(timer);
+  console.log(`failed ${progress.failed}, taken ${progress.taken}`);
+  return progress.placed;
+}
+
 /** Removes every cube and ghost placed by the registry's bots, optionally only within --radius meters of a point. */
 async function clean(): Promise<void> {
   const tokens = readRegistry().map((bot) => bot.token);
@@ -243,18 +357,18 @@ async function clean(): Promise<void> {
 /** Reads the options, places (or cleans) the art, and prints a summary. */
 async function main(): Promise<void> {
   // without DATABASE_URL, lib/db would quietly use a local database; allow that only when asked for (PGLITE_DIR, for testing)
-  if (!process.env.DATABASE_URL && !process.env.PGLITE_DIR) throw new Error("DATABASE_URL is not set; pass --env-file=<path to .env.local> to tsx");
   const [mode, blueprintPath] = positionals;
+  if (mode !== "crew" && !process.env.DATABASE_URL && !process.env.PGLITE_DIR) throw new Error("DATABASE_URL is not set; pass --env-file=<path to .env.local> to tsx");
   if (mode === "clean") return clean();
-  if (!["instant", "live", "ghost"].includes(mode) || !blueprintPath || options.latitude === undefined || options.longitude === undefined) {
-    throw new Error("usage: build-art.ts instant|live|ghost <blueprint.json> --latitude L --longitude L [options], or build-art.ts clean");
+  if (!["instant", "live", "crew", "ghost"].includes(mode) || !blueprintPath || options.latitude === undefined || options.longitude === undefined) {
+    throw new Error("usage: build-art.ts instant|live|crew|ghost <blueprint.json> --latitude L --longitude L [options], or build-art.ts clean");
   }
   const blocks: number[][] = JSON.parse(readFileSync(blueprintPath, "utf8")).blocks;
   const placements = buildOrder(placementsFor(blocks, Number(options.latitude), Number(options.longitude), Number(options.heading)));
   const box = boxOf(placements);
   console.log(`${placements.length} blocks over levels 0-${Math.max(...placements.map((placement) => placement.level))}`);
   console.log(`box: south ${box.south.toFixed(6)} west ${box.west.toFixed(6)} north ${box.north.toFixed(6)} east ${box.east.toFixed(6)}`);
-  console.log(`live cubes already in the box: ${await liveCubesIn(box)}`);
+  if (mode !== "crew") console.log(`live cubes already in the box: ${await liveCubesIn(box)}`);
   if (options["dry-run"]) return;
 
   const seconds = Number(options.seconds);
@@ -273,6 +387,9 @@ async function main(): Promise<void> {
     await playOut(items, bots, async (due) => {
       placed += await insertCubes(due.map(({ placement, bot }) => ({ placement, bot, placedAt: new Date() })));
     });
+  } else if (mode === "crew") {
+    if (!options.url) throw new Error("crew needs --url (the game's address, e.g. http://localhost:3000)");
+    placed = await crew(options.url.replace(/\/$/, ""), placements, Number(options.bots));
   } else {
     const [bot] = await ensureBots(1, 0);
     const items = placements.map((placement, index) => ({ placement, at: (index / placements.length) * seconds }));

@@ -93,6 +93,8 @@ main[data-mode="world"] .profile-button { right: 100px; }
 .place-suggestions { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
 .place-suggestions li { display: grid; gap: 1px; padding: 7px 10px; border-radius: 7px; cursor: pointer; }
 .place-suggestions li.highlighted { background: rgba(255, 255, 255, 0.09); }
+.place-credit { padding: 0 10px; font-size: 11px; }
+.place-credit a { color: inherit; }
 
 /* top-center */
 /* event cards: centered at the top in both modes; the width keeps clear of the top-right buttons */
