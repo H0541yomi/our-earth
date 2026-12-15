@@ -168,12 +168,14 @@ export default function TouchControls({
 export function TouchHelp() {
   return (
     <dl className="controls">
-      <dt>Left stick</dt><dd>move where you look: look up or down to fly up or down; push it all the way to sprint</dd>
-      <dt>Drag the screen</dt><dd>look around</dd>
-      <dt>Tap</dt><dd>use the brush on the block under the crosshair</dd>
-      <dt>Brush icons</dt><dd>left of the colors: build a cube, delete a cube or your ghost block, or place a free ghost block</dd>
-      <dt>👍</dt><dd>give the aimed cube kudos</dd>
-      <dt>Colors</dt><dd>swipe the color bar, tap a color</dd>
+      <dt>Joystick</dt><dd>move</dd>
+      <dt>Look up / down</dt><dd>fly up / down</dd>
+      <dt>Joystick to edge</dt><dd>fly faster</dd>
+      <dt>Drag</dt><dd>look around</dd>
+      <dt>Tap</dt><dd>use brush</dd>
+      <dt>Brushes</dt><dd>place, delete, ghost block</dd>
+      <dt>Thumbs up</dt><dd>give kudos</dd>
+      <dt>Color bar</dt><dd>change color</dd>
     </dl>
   );
 }
