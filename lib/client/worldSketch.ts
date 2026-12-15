@@ -145,8 +145,11 @@ const GHOST_CHUNK_CELLS = 4;
 /**
  * Real cube meshes are built per cube of this many slots a side, so a placement (or a poll that brings new cubes) rebuilds
  * only the chunks it touched: rebuilding one mesh of ~4k cubes froze the game for ~400 ms every time a block landed.
+ * Not smaller: p5 keeps GPU buffers for at most 1000 geometries, and past that it rebuilds every chunk's edges each frame
+ * (8-slot chunks hit that in a 65k-cube city: ~0.2 fps). ponytail: a build big enough for 1000 16-slot chunks in the
+ * load radius thrashes again; merge chunks or raise p5's cache if that happens.
  */
-const CUBE_CHUNK_CELLS = 8;
+const CUBE_CHUNK_CELLS = 16;
 
 /** Returns the chunk key of a slot for chunks `size` slots a side. */
 function chunkKeyOf(slot: { row: number; column: number; level: number }, size: number): string {
