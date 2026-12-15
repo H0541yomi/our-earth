@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type P5 from "p5";
 import { availableColorIndices } from "@/lib/colors";
-import { CUBE_LOAD_RADIUS_METERS, CUBE_POLL_MILLISECONDS, MAX_BUILD_HEIGHT_CUBES, FEATURES, LIKES_PER_DAY, UNDO_SECONDS } from "@/lib/constants";
+import { CUBE_LOAD_RADIUS_METERS, CUBE_POLL_MILLISECONDS, MAX_BUILD_HEIGHT_CUBES, MAX_CUBES_PER_RESPONSE, FEATURES, LIKES_PER_DAY, UNDO_SECONDS } from "@/lib/constants";
 import { cellCenter, cellKey, fromLocalMeters } from "@/lib/grid";
 import { ApiRequestError, creditsAt, getJson, messageForError, postJson, type HeldBank } from "@/lib/client/api";
 import { clampPitch, LOOK_RADIANS_PER_PIXEL, type Slot } from "@/lib/client/placement";
@@ -285,10 +285,18 @@ export default function WorldView(props: Props) {
       // ponytail: ghost details are re-sent in full every 30 s / on a cube full refresh, which also heals any ghost a delta missed.
       const fullGhosts = full || Date.now() - ghostsFullAt > FULL_REFRESH_MILLISECONDS;
       try {
+        const boxUrl = `/api/cubes?south=${south}&west=${west}&north=${northEdge}&east=${eastEdge}`;
         const data = await getJson<CubesResponse>(
-          `/api/cubes?south=${south}&west=${west}&north=${northEdge}&east=${eastEdge}${full ? "" : `&since=${latestId}`}` +
+          boxUrl + (full ? "" : `&since=${latestId}`) +
             (withGhosts ? `&ghosts=1${fullGhosts ? "" : `&ghostsSince=${latestGhostId}`}` : ""),
         );
+        // The server caps each response, so a full load fetches every page before it replaces the cubes; otherwise a
+        // busy box loses its newest cubes on each full refresh and they pop back in on the next delta.
+        for (let page = data; full && page.cubes.length >= MAX_CUBES_PER_RESPONSE; ) {
+          page = await getJson<CubesResponse>(`${boxUrl}&since=${data.latestId}`);
+          data.cubes.push(...page.cubes);
+          data.latestId = page.latestId;
+        }
         if (cancelled || world.origin !== origin) return; // origin moved mid-request; next tick refetches
         if (full) {
           for (const id of [...world.cubes.keys()]) if (id > 0) world.cubes.delete(id); // keep optimistic ones

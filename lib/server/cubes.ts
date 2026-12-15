@@ -1,6 +1,6 @@
 /** Cubes: placing and deleting (grid snap, credit bank, and race safety), reading a map box, and stack tops for the map. */
 import { isColorAvailable } from "../colors";
-import { BLOCKS_FREE, MAX_BUILD_HEIGHT_CUBES, UNDO_SECONDS } from "../constants";
+import { BLOCKS_FREE, MAX_BUILD_HEIGHT_CUBES, MAX_CUBES_PER_RESPONSE, UNDO_SECONDS } from "../constants";
 import { query } from "../db";
 import { cellCenter, cellFor, cellKey } from "../grid";
 import type { Actor } from "../session";
@@ -12,7 +12,6 @@ import { ApiFailure, isRecord, numberParam } from "./http";
 import { ACTIVITY_TILE_DEGREES, DAILY_WINDOW_DAYS, HOURLY_WINDOW_HOURS, placementCost } from "./pricing";
 
 const MAX_BOX_SPAN_DEGREES = 0.05;
-const MAX_CUBES_PER_RESPONSE = 5000;
 const MAX_TOPS = 20_000;
 const REMOVED_WINDOW_SECONDS = 60;
 
