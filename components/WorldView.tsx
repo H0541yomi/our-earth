@@ -113,6 +113,8 @@ export default function WorldView(props: Props) {
   const [coordinates, setCoordinates] = useState({ latitude: start.latitude, longitude: start.longitude });
   const [cost, setCost] = useState<number | null>(null);
   const [helpOpen, setHelpOpen] = useState(false);
+  // Blocks fetched so far while a fresh load pages through a busy area (null when no such load is running).
+  const [loadingBlocks, setLoadingBlocks] = useState<number | null>(null);
   /** Runs a touch tap or button action; set by the world effect, where the place/delete/ghost/kudos functions live. */
   const touchActionRef = useRef<(action: TouchAction) => void>(() => {});
 
@@ -306,6 +308,10 @@ export default function WorldView(props: Props) {
       const withGhosts = world.ghostVisibility !== "none" && pollCount++ % GHOST_POLL_EVERY === 0;
       // ponytail: ghost details are re-sent in full every 30 s / on a cube full refresh, which also heals any ghost a delta missed.
       const fullGhosts = full || Date.now() - ghostsFullAt > FULL_REFRESH_MILLISECONDS;
+      // A fresh load (first one, or after re-origin) that needs more than one page shows the loading screen; the 30 s
+      // refreshes page quietly because the old cubes stay on screen meanwhile.
+      let showsLoading = false;
+      const freshLoad = needsFull;
       try {
         const boxUrl = `/api/cubes?south=${south}&west=${west}&north=${northEdge}&east=${eastEdge}`;
         const data = await getJson<CubesResponse>(
@@ -314,10 +320,13 @@ export default function WorldView(props: Props) {
         );
         // The server caps each response, so a full load fetches every page before it replaces the cubes; otherwise a
         // busy box loses its newest cubes on each full refresh and they pop back in on the next delta.
+        showsLoading = freshLoad && full && data.cubes.length >= MAX_CUBES_PER_RESPONSE;
+        if (showsLoading) setLoadingBlocks(data.cubes.length);
         for (let page = data; full && page.cubes.length >= MAX_CUBES_PER_RESPONSE; ) {
           page = await getJson<CubesResponse>(`${boxUrl}&since=${data.latestId}`);
           data.cubes.push(...page.cubes);
           data.latestId = page.latestId;
+          if (showsLoading && !cancelled) setLoadingBlocks(data.cubes.length);
         }
         if (cancelled || world.origin !== origin) return; // origin moved mid-request; next tick refetches
         if (full) {
@@ -340,6 +349,8 @@ export default function WorldView(props: Props) {
         // ponytail: polling errors are silent; the next tick retries.
       } finally {
         busy = false;
+        // Hidden two frames later, so it stays up through the frame that builds the meshes for the new cubes.
+        if (showsLoading && !cancelled) requestAnimationFrame(() => requestAnimationFrame(() => setLoadingBlocks(null)));
       }
     }
     void poll();
@@ -621,7 +632,15 @@ export default function WorldView(props: Props) {
         {coordinates.latitude.toFixed(5)}, {coordinates.longitude.toFixed(5)}
         {!!cost && <div className="world-cost">{cost.toLocaleString()} credits per cube here</div>}
       </div>
-      {!locked && !helpOpen && <div className="panel play-hint">Click to play</div>}
+      {!locked && !helpOpen && loadingBlocks === null && <div className="panel play-hint">Click to play</div>}
+      {loadingBlocks !== null && (
+        <div className="loading-screen" role="status">
+          <div className="panel loading-panel">
+            <span className="loading-spinner" aria-hidden="true" />
+            Loading blocks… {loadingBlocks.toLocaleString()}
+          </div>
+        </div>
+      )}
       <GhostVisibilityMenu value={ghostVisibility} onChange={changeGhostVisibility} onClearMine={clearMyGhosts} />
       <button className="panel-button icon-button help-button" data-hud onClick={() => setHelpOpen(true)} aria-label="Controls help" title="Controls">
         ?
