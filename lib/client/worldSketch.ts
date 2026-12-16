@@ -6,7 +6,7 @@
 import type P5 from "p5";
 import { colorHex } from "../colors";
 import { CUBE_SIDE_METERS, GHOST_LIFETIME_SECONDS, MAX_BUILD_HEIGHT_CUBES } from "../constants";
-import { cellCenter, cellFor, cellKey, toLocalMeters, type LatLng } from "../grid";
+import { cellCenter, cellFor, cellKey, ROWS_PER_BAND, toLocalMeters, type LatLng } from "../grid";
 import type { Cube, Ghost } from "../types";
 import {
   aimAt,
@@ -121,12 +121,17 @@ const VERTICAL_FOV_RADIANS = (75 * Math.PI) / 180;
 const NEAR_METERS = 0.2;
 const FAR_METERS = 1200;
 const SKY_RADIUS_METERS = 900;
-const GROUND_SIZE_METERS = 520;
-/** Grid lines are drawn this far (each way) around the player; fog hides the cut-off. */
+/** Big enough that its edge is lost in the fog. */
+const GROUND_SIZE_METERS = 2400;
+/** Grid lines are drawn this far (each way) around the player; their own, nearer fog hides the cut-off. */
 const GRID_HALF_EXTENT_METERS = 96;
 const GRID_LINE_WIDTH_METERS = 0.02 * CUBE_SIDE_METERS;
 /** Distance at which fog covers about 63% (exponential squared falloff). */
-const FOG_DISTANCE_METERS = 100;
+const FOG_DISTANCE_METERS = 300;
+/** The ground grid fades out much sooner than cubes, so its edge at GRID_HALF_EXTENT_METERS never shows. */
+const GRID_FOG_DISTANCE_METERS = 100;
+/** Cube edge lines, drawn by the cube shader (not p5 strokes), in screen pixels on each side of an edge. */
+const EDGE_HALF_WIDTH_PIXELS = 0.75;
 
 // Colors as 0-255 triples. The fog color equals the sky at the horizon so the ground melts into it.
 const HORIZON_COLOR = [232, 238, 245] as const;
@@ -258,16 +263,37 @@ function expireGhosts(world: World, now: number) {
  * Returns the fog hooks for p5's built-in shaders: a varying with the horizontal distance from the eye (height is ignored,
  * so looking down from above is not fogged) and a mix toward the horizon color. `eye` gives the eye's render-space [x, z].
  */
-function fogHooks(vertexType: "Vertex" | "StrokeVertex", eye: () => [number, number]) {
-  const [red, green, blue] = HORIZON_COLOR.map((channel) => (channel / 255).toFixed(4));
+function fogHooks(vertexType: "Vertex" | "StrokeVertex", eye: () => [number, number], distance = FOG_DISTANCE_METERS) {
   return {
     uniforms: { "vec2 uFogEye": eye },
     vertexDeclarations: "out float vFogDistance;",
     fragmentDeclarations: "in float vFogDistance;",
     [`${vertexType} getWorldInputs`]: `(${vertexType} inputs) { vFogDistance = length(inputs.position.xz - uFogEye); return inputs; }`,
+    "vec4 getFinalColor": `(vec4 color, vec2 texCoord) { ${fogGlsl(distance)} return color; }`,
+  };
+}
+
+/** GLSL that mixes `color` toward the horizon color by the fog at vFogDistance. */
+function fogGlsl(distance: number): string {
+  const [red, green, blue] = HORIZON_COLOR.map((channel) => (channel / 255).toFixed(4));
+  return `color.rgb = mix(color.rgb, vec3(${red}, ${green}, ${blue}), 1.0 - exp(-pow(vFogDistance / ${distance.toFixed(1)}, 2.0)));`;
+}
+
+/**
+ * The fog hooks plus cube edges: each box face's texture coordinates run 0..1, so a pixel within EDGE_HALF_WIDTH_PIXELS
+ * of a face's border (measured with screen-space derivatives) takes the edge color. Drawing edges here instead of as p5
+ * strokes keeps the cube meshes to plain triangles: stroke geometry was most of the build time and of each frame.
+ */
+function cubeHooks(eye: () => [number, number]) {
+  const [red, green, blue] = EDGE_COLOR.map((channel) => (channel / 255).toFixed(4));
+  return {
+    ...fogHooks("Vertex", eye),
     "vec4 getFinalColor": `(vec4 color, vec2 texCoord) {
-      float fog = 1.0 - exp(-pow(vFogDistance / ${FOG_DISTANCE_METERS.toFixed(1)}, 2.0));
-      color.rgb = mix(color.rgb, vec3(${red}, ${green}, ${blue}), fog);
+      vec2 border = min(texCoord, 1.0 - texCoord);
+      vec2 width = min(fwidth(texCoord) * ${EDGE_HALF_WIDTH_PIXELS.toFixed(2)}, vec2(0.2));
+      vec2 inside = smoothstep(width * 0.5, width * 1.5, border);
+      color.rgb = mix(vec3(${red}, ${green}, ${blue}), color.rgb, min(inside.x, inside.y));
+      ${fogGlsl(FOG_DISTANCE_METERS)}
       return color;
     }`,
   };
@@ -304,6 +330,8 @@ export function createWorldSketch(world: World, container: HTMLElement) {
     let skyGeometry: P5.Geometry;
     let gridGeometry: P5.Geometry;
     let fillShader: P5.Shader;
+    let cubeShader: P5.Shader;
+    let gridShader: P5.Shader;
     let strokeShader: P5.Shader;
     /**
      * Ghost meshes per GHOST_CHUNK_CELLS³ chunk of slots, keyed by chunk. `signature` lists the chunk's ghosts, so a change
@@ -401,21 +429,41 @@ export function createWorldSketch(world: World, container: HTMLElement) {
       cubeChunks = nextChunks;
     }
 
-    /** Builds one mesh of solid cubes in their palette colors with dark edges. */
+    /**
+     * Builds one mesh of the cubes' visible faces in their palette colors (cubeShader draws the dark edges). A face that
+     * touches another cube of the same chunk can never be seen, so it is left out: in hollow buildings that drops about
+     * two thirds of the triangles. Faces against a neighbor in another chunk are kept, so a change there never opens a hole.
+     */
     function buildCubeMesh(boxes: Box[]): P5.Geometry {
+      const here = new Set(boxes.map(({ cube }) => cellKey(cube.row, cube.column, cube.level)));
+      const half = CUBE_SIDE_METERS / 2;
       return p.buildGeometry(() => {
-        p.stroke(EDGE_COLOR[0], EDGE_COLOR[1], EDGE_COLOR[2]);
+        p.noStroke();
         for (const { cube, min, max } of boxes) {
-          const [x, y, z] = toRenderSpace({
-            east: (min.east + max.east) / 2,
-            north: (min.north + max.north) / 2,
-            up: (min.up + max.up) / 2,
-          });
-          p.push();
-          p.translate(x, y, z);
+          const { row, column, level } = cube;
+          const has = (r: number, c: number, l: number) => here.has(cellKey(r, c, l));
+          // Rows only line up with their neighbors inside a band (columns shift at band edges).
+          const sameBand = (r: number) => Math.floor(r / ROWS_PER_BAND) === Math.floor(row / ROWS_PER_BAND);
+          const [x, y, z] = toRenderSpace({ east: (min.east + max.east) / 2, north: (min.north + max.north) / 2, up: (min.up + max.up) / 2 });
           p.fill(colorHex(cube.colorIndex));
-          p.box(CUBE_SIDE_METERS);
-          p.pop();
+          // [hidden by a neighbor, offset in render space (x east, y down, z south), rotation that turns a plane's +z normal outward]
+          const faces: [boolean, [number, number, number], [number, number]][] = [
+            [has(row, column + 1, level), [half, 0, 0], [0, Math.PI / 2]],
+            [has(row, column - 1, level), [-half, 0, 0], [0, -Math.PI / 2]],
+            [has(row, column, level + 1), [0, -half, 0], [Math.PI / 2, 0]],
+            [has(row, column, level - 1), [0, half, 0], [-Math.PI / 2, 0]],
+            [sameBand(row + 1) && has(row + 1, column, level), [0, 0, -half], [0, Math.PI]],
+            [sameBand(row - 1) && has(row - 1, column, level), [0, 0, half], [0, 0]],
+          ];
+          for (const [hidden, [dx, dy, dz], [rotateX, rotateY]] of faces) {
+            if (hidden) continue;
+            p.push();
+            p.translate(x + dx, y + dy, z + dz);
+            if (rotateY) p.rotateY(rotateY);
+            if (rotateX) p.rotateX(rotateX);
+            p.plane(CUBE_SIDE_METERS, CUBE_SIDE_METERS);
+            p.pop();
+          }
         }
       });
     }
@@ -611,6 +659,8 @@ export function createWorldSketch(world: World, container: HTMLElement) {
         return [x, z];
       };
       fillShader = p.baseMaterialShader().modify(fogHooks("Vertex", fogEye));
+      cubeShader = p.baseMaterialShader().modify(cubeHooks(fogEye));
+      gridShader = p.baseMaterialShader().modify(fogHooks("Vertex", fogEye, GRID_FOG_DISTANCE_METERS));
       strokeShader = p.baseStrokeShader().modify(fogHooks("StrokeVertex", fogEye));
       buildSky();
       buildGrid();
@@ -667,14 +717,15 @@ export function createWorldSketch(world: World, container: HTMLElement) {
       const anchor = world.gridAnchor;
       const snappedEast = anchor.east + CUBE_SIDE_METERS * Math.round((world.position.east - anchor.east) / CUBE_SIDE_METERS);
       const snappedNorth = anchor.north + CUBE_SIDE_METERS * Math.round((world.position.north - anchor.north) / CUBE_SIDE_METERS);
+      p.shader(gridShader);
       p.push();
       p.translate(snappedEast, 0.02, -snappedNorth);
       p.model(gridGeometry);
       p.pop();
 
-      p.stroke(EDGE_COLOR[0], EDGE_COLOR[1], EDGE_COLOR[2]); // model() skips a geometry's edges while noStroke (set by the ground) is on
-      p.strokeWeight(1.5);
+      p.shader(cubeShader);
       for (const chunk of cubeChunks.values()) p.model(chunk.geometry);
+      p.shader(fillShader);
 
       drawGhosts(now);
 

@@ -39,7 +39,7 @@ export function topsFromCubes(cubes: Iterable<CellTop>, bounds?: LngLatBounds): 
  * Draws the top face of each cell's highest cube, seen from above (the map is top-down, so height is not drawn).
  * Every corner is projected through the map, so the squares stick to the ground while it pans or zooms.
  */
-export function drawCellTops(p: P5, map: MapLibreMap, tops: CellTop[]) {
+export function drawCellTops(p: P5 | P5.Graphics, map: MapLibreMap, tops: CellTop[]) {
   const half = CUBE_SIDE_METERS / 2;
   p.stroke(0, 0, 0, 90);
   p.strokeWeight(0.5);

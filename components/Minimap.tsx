@@ -4,7 +4,6 @@ import { useEffect, useRef, type RefObject } from "react";
 import type P5 from "p5";
 import * as maplibregl from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
-import { CUBE_LOAD_RADIUS_METERS } from "@/lib/constants";
 import { fromLocalMeters } from "@/lib/grid";
 import { drawCellTops, simplifyMapStyle, MAP_STYLE_URL, topsFromCubes } from "@/lib/client/mapTops";
 import type { World } from "@/lib/client/worldSketch";
@@ -15,12 +14,12 @@ import type { CellTop } from "@/lib/types";
 /** Web Mercator meters per 512 px tile at zoom 0 at the equator (MapLibre's tile size). */
 const EQUATOR_METERS_PER_TILE_PIXEL = 40_075_016.686 / 512;
 
-/**
- * Returns the zoom at which the minimap's shorter side spans the world's render distance each way from the player
- * (CUBE_LOAD_RADIUS_METERS, where cubes stop loading and the fog is ~98%). Depends on latitude because Mercator stretches.
- */
+/** How far the minimap shows each way from the player: close enough that single cubes still read as squares. */
+const MINIMAP_RADIUS_METERS = 200;
+
+/** Returns the zoom at which the minimap's shorter side spans MINIMAP_RADIUS_METERS each way. Depends on latitude because Mercator stretches. */
 function zoomForRenderDistance(latitude: number, sidePixels: number): number {
-  const metersPerPixel = (2 * CUBE_LOAD_RADIUS_METERS) / Math.max(sidePixels, 1);
+  const metersPerPixel = (2 * MINIMAP_RADIUS_METERS) / Math.max(sidePixels, 1);
   return Math.log2((EQUATOR_METERS_PER_TILE_PIXEL * Math.cos((latitude * Math.PI) / 180)) / metersPerPixel);
 }
 const RECENTER_MILLISECONDS = 100;
@@ -39,6 +38,10 @@ export default function Minimap({ worldRef, onClick }: { worldRef: RefObject<Wor
     let cancelled = false;
     let sketch: P5 | undefined;
     let tops: CellTop[] = [];
+    let allTops: CellTop[] = [];
+    let topsOf: unknown = null; // the world.boxes array allTops was made from; the sketch replaces it whenever cubes change
+    let layer: P5.Graphics | null = null;
+    let layerStale = true;
     /** Where the player stands, as latitude/longitude. */
     const standing = () => fromLocalMeters(world.origin, world.position.east, world.position.north);
     const start = standing();
@@ -60,7 +63,12 @@ export default function Minimap({ worldRef, onClick }: { worldRef: RefObject<Wor
     const timer = setInterval(() => {
       const here = standing();
       map.jumpTo({ center: [here.longitude, here.latitude], zoom: zoomForRenderDistance(here.latitude, sidePixels()) });
-      tops = topsFromCubes(world.cubes.values(), map.getBounds());
+      if (topsOf !== world.boxes) {
+        allTops = topsFromCubes(world.cubes.values());
+        topsOf = world.boxes;
+      }
+      tops = topsFromCubes(allTops, map.getBounds());
+      layerStale = true;
     }, RECENTER_MILLISECONDS);
 
     (async () => {
@@ -73,8 +81,15 @@ export default function Minimap({ worldRef, onClick }: { worldRef: RefObject<Wor
           p.frameRate(30);
         };
         p.draw = () => {
+          // The tops only move when the map recenters, so they are drawn once per recenter into a layer, not every frame.
+          if (!layer || layer.width !== p.width || layer.height !== p.height) layer = p.createGraphics(p.width, p.height);
+          if (layerStale) {
+            layer.clear();
+            drawCellTops(layer, map, tops);
+            layerStale = false;
+          }
           p.clear();
-          drawCellTops(p, map, tops);
+          p.image(layer, 0, 0);
           // Player arrow at the center; yaw is clockwise from north and the map is north-up, so it is a plain clockwise rotation.
           p.push();
           p.translate(p.width / 2, p.height / 2);

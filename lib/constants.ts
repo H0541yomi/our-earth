@@ -54,8 +54,8 @@ export const MAX_LIVE_GHOSTS_PER_PLAYER = 10_000;
 /** Highest stack level allowed; level 0 sits on the ground. */
 export const MAX_BUILD_HEIGHT_CUBES = 100;
 
-/** How far around the player cubes are loaded, in meters. */
-export const CUBE_LOAD_RADIUS_METERS = 200;
+/** How far around the player cubes are loaded, in meters: far enough that the fog (300 m) mostly hides where they stop. */
+export const CUBE_LOAD_RADIUS_METERS = 400;
 /** Most cubes one GET /api/cubes returns (oldest first); a box with more comes in pages via `since`. */
 export const MAX_CUBES_PER_RESPONSE = 5000;
 
