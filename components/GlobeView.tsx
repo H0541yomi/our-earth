@@ -175,6 +175,8 @@ export default function GlobeView({ active, flyTarget, onDropAvatar, onToast }: 
       attributionControl: { compact: false },
     });
     mapRef.current = map;
+    // Dev server only: exposes the map as window.ourEarthMap so a capture script can steer it frame by frame (promo footage).
+    if (process.env.NODE_ENV === "development") (window as unknown as { ourEarthMap: unknown }).ourEarthMap = map;
     /** Keeps the zoom-out limit matched to the window size, so the globe never shrinks past one on-screen size. */
     const capZoomOut = () => {
       const limit = minimumZoom(map);
