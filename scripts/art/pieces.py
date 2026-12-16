@@ -2,7 +2,7 @@
 Builds one simple 3D art piece from Blender primitives in palette colors, front facing -Y, for scripts/voxelize.py to turn
 into blocks. Run both in one Blender process (see scripts/art/make.sh):
   blender -b --factory-startup -P scripts/art/pieces.py -P scripts/voxelize.py -- --piece rocket --out rocket.json --height 26
-Pieces: tree, rocket, duck, mushroom, castle, balloon.
+Pieces: tree, rocket, duck, mushroom, castle, balloon, windmill, snowman, lighthouse.
 """
 import argparse
 import math
@@ -120,7 +120,46 @@ def balloon():
     add("cube", "#888888", (0, 0, 0.5), scale=(0.6, 0.6, 0.5))
 
 
-PIECES = {builder.__name__: builder for builder in (tree, rocket, duck, mushroom, castle, balloon)}
+def windmill():
+    """A Dutch windmill: tapered brown tower on a grey base, dark cap, four white sails on a hub facing front."""
+    add("cube", "#888888", (0, 0, 1), scale=(4, 4, 1))
+    add("cone", "#A06A42", (0, 0, 8), vertices=8, radius1=3.4, radius2=2.2, depth=14)
+    add("cone", "#222222", (0, 0, 16.5), vertices=8, radius1=2.8, radius2=0.4, depth=3)
+    add("cube", "#222222", (0, -2.2, 6), scale=(0.8, 0.4, 1.4))
+    add("cylinder", "#E4E4E4", (0, -3, 14), rotation=(math.pi / 2, 0, 0), radius=0.8, depth=1.4)
+    for quarter in range(4):
+        angle = quarter * math.pi / 2 + math.radians(20)
+        add("cube", "#FFFFFF", (5 * math.sin(angle), -3.4, 14 + 5 * math.cos(angle)), scale=(0.9, 0.2, 4.2), rotation=(0, angle, 0))
+
+
+def snowman():
+    """A snowman: three white snowballs, black coal eyes and buttons, an orange carrot nose, a black top hat and a red scarf."""
+    add("uv_sphere", "#FFFFFF", (0, 0, 3.4), radius=3.6)
+    add("uv_sphere", "#FFFFFF", (0, 0, 8.6), radius=2.7)
+    add("uv_sphere", "#FFFFFF", (0, 0, 12.6), radius=2)
+    add("cylinder", "#E50000", (0, 0, 10.9), radius=2.1, depth=0.9)
+    add("cube", "#E50000", (1.3, -1.9, 9.4), scale=(0.6, 0.3, 1.4))
+    add("cone", "#E59500", (0, -2.6, 12.6), rotation=(math.pi / 2, 0, 0), radius1=0.45, radius2=0, depth=2)
+    for side in (-1, 1):
+        add("uv_sphere", "#222222", (side * 0.8, -2.0, 13.4), radius=0.55)
+    for height, depth in ((9.2, -2.75), (7.4, -2.6), (4.6, -3.65)):
+        add("uv_sphere", "#222222", (0, depth, height), radius=0.55)
+    add("cylinder", "#222222", (0, 0, 14.4), radius=2.4, depth=0.4)
+    add("cylinder", "#222222", (0, 0, 16), radius=1.5, depth=3)
+
+
+def lighthouse():
+    """A lighthouse on a rock: red and white striped tapered tower, black gallery, yellow lantern, red dome roof."""
+    add("cylinder", "#888888", (0, 0, 1), vertices=10, radius=4.5, depth=2)
+    for band in range(5):
+        add("cone", "#E50000" if band % 2 == 0 else "#FFFFFF", (0, 0, 3.6 + band * 3.2), radius1=2.8 - band * 0.25, radius2=2.55 - band * 0.25, depth=3.2)
+    add("cylinder", "#222222", (0, 0, 19.6), radius=2.6, depth=0.8)
+    add("cylinder", "#E5D900", (0, 0, 21.2), radius=1.4, depth=2.4)
+    dome = add("uv_sphere", "#E50000", (0, 0, 22.4), radius=1.7)
+    cut_below(dome, -0.05)
+
+
+PIECES = {builder.__name__: builder for builder in (tree, rocket, duck, mushroom, castle, balloon, windmill, snowman, lighthouse)}
 
 
 def main():

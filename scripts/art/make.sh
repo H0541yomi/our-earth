@@ -5,7 +5,7 @@ set -e
 BLENDER="${BLENDER:-blender}"
 VTUBER="${VTUBER:-$HOME/Documents/random/pink-chignon-vtuber/v3/out/pink_vtuber.vrm}"
 mkdir -p scripts/art/out /tmp/our-earth-art
-for piece in tree:20 rocket:26 duck:14 mushroom:18 castle:18 balloon:24; do
+for piece in tree:20 rocket:26 duck:14 mushroom:18 castle:18 balloon:24 windmill:22 snowman:18 lighthouse:24; do
   name="${piece%%:*}"
   "$BLENDER" -b --factory-startup -P scripts/art/pieces.py -P scripts/voxelize.py -- --piece "$name" \
     --out "scripts/art/out/$name.json" --height "${piece##*:}" --preview "/tmp/our-earth-art/$name.png"
@@ -20,3 +20,7 @@ OSM=/tmp/our-earth-art/fidi-osm.json
 "$BLENDER" -b --factory-startup -P scripts/art/nyc.py -P scripts/voxelize.py -- --osm "$OSM" --box 40.7070,-74.0150,40.7135,-74.0075 \
   --out scripts/art/out/nyc.json --height 98 --front +y --keep-all --preview /tmp/our-earth-art/nyc.png
 python3 scripts/art/windows.py scripts/art/out/nyc.json
+# A small Earth on a stand, from Natural Earth's 110m land polygons (public domain).
+LAND=/tmp/our-earth-art/ne_110m_land.geojson
+[ -f "$LAND" ] || curl -sL https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_110m_land.geojson -o "$LAND"
+python3 scripts/art/earth.py --land "$LAND" --out scripts/art/out/earth.json --radius 12
