@@ -12,8 +12,8 @@ export const BASE_PLACE_COST = 100;
 /** Every final cube price (placing and deleting) is multiplied by this: 0.5 halves them without slowing how fast credits are earned. */
 export const PLACE_COST_MULTIPLIER = 0.5;
 
-/** Temporary switch: placing and deleting cubes costs nothing (kudos rewards still use the normal price). Set false to charge again. */
-export const BLOCKS_FREE = true;
+/** Switch: when true, placing and deleting cubes costs nothing (kudos rewards still use the normal price). False charges credits. */
+export const BLOCKS_FREE = false;
 
 /**
  * Seconds it takes to earn BASE_PLACE_COST credits outside of events; credits accrue continuously. A Rush Hour's
