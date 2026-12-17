@@ -85,7 +85,7 @@ function isTyping(): boolean {
 
 /**
  * Full-screen first-person p5 WEBGL world for placing cubes. Click to lock the mouse, fly with
- * WASD/Space/Shift (Ctrl to sprint), aim with the center crosshair, left click to place, right click to delete, wheel to
+ * WASD/Space/Shift (Ctrl to sprint), aim with the center crosshair, left click to place, right click to delete, wheel or arrow keys to
  * change color, G for free ghost blocks (shared, fade after 20 min unless you keep building onto their structure, or when their builder goes offline; click one outside
  * ghost mode to build it for real), E to give someone's cube kudos (pays its builder if online), R to report.
  * The top-right ghost menu picks which ghost blocks show (none, private, public). Loads and polls nearby cubes and ghosts, shows a
@@ -203,8 +203,14 @@ export default function WorldView(props: Props) {
     });
     if (host) resizeObserver.observe(host);
 
+    /** Selects the next (+1) or previous (-1) color, wrapping around: the fixed palette, then this week's limited colors. */
+    const stepColor = (direction: number) => {
+      const colors = availableColorIndices(Date.now());
+      const position = Math.max(0, colors.indexOf(latest.current.colorIndex));
+      latest.current.onColor(colors[(position + direction + colors.length) % colors.length]);
+    };
     // Keyboard: WASD/Space/Shift are held keys the sketch reads each frame; R reports the aimed cube.
-    /** Records a held key (unless typing); G toggles ghost mode, and E (kudos), R (report) and Space work while locked. */
+    /** Records a held key (unless typing); G toggles ghost mode, and E (kudos), R (report), Space and the arrow keys (change color) work while locked. */
     const onKeyDown = (event: KeyboardEvent) => {
       if (isTyping()) {
         world.keys.clear();
@@ -219,6 +225,10 @@ export default function WorldView(props: Props) {
       if (event.code === "Space") event.preventDefault();
       if (event.code === "KeyR" && !event.repeat) void reportAimedCube();
       if (event.code === "KeyE" && !event.repeat) void likeAimedCube();
+      if (event.code.startsWith("Arrow")) {
+        event.preventDefault(); // keep the page from scrolling
+        if (!event.repeat) stepColor(event.code === "ArrowUp" || event.code === "ArrowRight" ? 1 : -1);
+      }
     };
     /** Forgets a released key. */
     const onKeyUp = (event: KeyboardEvent) => world.keys.delete(event.code);
@@ -274,9 +284,7 @@ export default function WorldView(props: Props) {
       if (!ready) return;
       lastWheelStepAt = now;
       wheelPixels = 0;
-      const colors = availableColorIndices(Date.now()); // the fixed palette, then this week's limited colors
-      const position = Math.max(0, colors.indexOf(latest.current.colorIndex));
-      latest.current.onColor(colors[(position - Math.sign(pixels) + colors.length) % colors.length]);
+      stepColor(-Math.sign(pixels));
     };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
@@ -654,7 +662,7 @@ export default function WorldView(props: Props) {
             <dt>Ctrl</dt><dd>fly faster</dd>
             <dt>Left click</dt><dd>place</dd>
             <dt>Right click</dt><dd>delete</dd>
-            <dt>Scroll</dt><dd>change color</dd>
+            <dt>Scroll / ↑↓←→</dt><dd>change color</dd>
             <dt>G</dt><dd>ghost block mode</dd>
             <dt>E</dt><dd>give kudos</dd>
             <dt>R</dt><dd>report a cube</dd>
