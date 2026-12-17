@@ -227,7 +227,7 @@ export default function WorldView(props: Props) {
       if (event.code === "KeyE" && !event.repeat) void likeAimedCube();
       if (event.code.startsWith("Arrow")) {
         event.preventDefault(); // keep the page from scrolling
-        if (!event.repeat) stepColor(event.code === "ArrowUp" || event.code === "ArrowRight" ? 1 : -1);
+        if (!event.repeat) stepColor(event.code === "ArrowDown" || event.code === "ArrowRight" ? 1 : -1);
       }
     };
     /** Forgets a released key. */
